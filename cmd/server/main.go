@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,8 +52,8 @@ func main() {
 				slog.Warn("initial epg refresh failed", "err", err)
 			}
 		}()
-		epgStore.StartAutoRefresh(ctx)
 	}
+	epgStore.StartAutoRefresh(ctx)
 
 	histStore, err := history.NewStore(cfg.HistoryPath)
 	if err != nil {
@@ -65,6 +66,66 @@ func main() {
 	streamMgr := stream.NewManager(cfg.Stream, store)
 	streamMgr.SetWatchRecorder(histStore)
 	player := controller.NewPlayer(cfg, store, streamMgr)
+
+	// Hot-reload channels, EPG, and runtime settings without interrupting active TV playback.
+	var reloadMu sync.Mutex
+	reloadConfig := func(rCtx context.Context, trigger string) (int, error) {
+		reloadMu.Lock()
+		defer reloadMu.Unlock()
+
+		newCfg, err := config.Load(*cfgPath)
+		if err != nil {
+			slog.Warn("config hot-reload rejected (keeping previous config)", "trigger", trigger, "err", err)
+			return len(store.List()), err
+		}
+
+		store.UpdateConfig(newCfg.Sources, newCfg.Stream.IPv4Only, newCfg.Stream.UserAgent)
+		epgStore.UpdateConfig(newCfg.EPG, newCfg.Stream.UserAgent)
+		streamMgr.UpdateConfig(newCfg.Stream)
+		player.UpdateConfig(newCfg)
+
+		if err := store.Refresh(rCtx); err != nil {
+			slog.Warn("channel refresh during hot-reload had errors", "trigger", trigger, "err", err)
+		}
+		go store.ProbeAllSources(ctx)
+		if epgStore.Enabled() {
+			go func() {
+				if err := epgStore.Refresh(ctx); err != nil {
+					slog.Warn("epg refresh during hot-reload failed", "trigger", trigger, "err", err)
+				}
+			}()
+		}
+
+		chCount := len(store.List())
+		slog.Info("config hot-reloaded without interrupting playback", "trigger", trigger, "channels", chCount)
+		return chCount, nil
+	}
+
+	// Listen for SIGHUP (e.g. `docker kill -s HUP local-iptv`) to trigger hot-reload.
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	go func() {
+		defer signal.Stop(hupCh)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hupCh:
+				rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				_, _ = reloadConfig(rCtx, "sighup")
+				cancel()
+			}
+		}
+	}()
+
+	// Automatically hot-reload when the config file changes on disk (works cleanly across Docker bind mounts).
+	if strings.TrimSpace(*cfgPath) != "" {
+		go watchConfigFile(ctx, *cfgPath, func() {
+			rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			_, _ = reloadConfig(rCtx, "file-watch")
+			cancel()
+		})
+	}
 
 	// Run initial SSDP discovery asynchronously so startup never blocks even if TV is off.
 	go func() {
@@ -106,6 +167,19 @@ func main() {
 		}
 		go store.ProbeAllSources(ctx)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channels": len(store.List())})
+	})
+
+	mux.HandleFunc("/api/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		chCount, err := reloadConfig(r.Context(), "api")
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channels": chCount})
 	})
 
 	mux.HandleFunc("/api/epg", func(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +304,35 @@ func main() {
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		slog.Error("server failed", "err", err)
 		os.Exit(1)
+	}
+}
+
+func watchConfigFile(ctx context.Context, path string, onChange func()) {
+	var lastMod time.Time
+	var lastSize int64
+	if info, err := os.Stat(path); err == nil {
+		lastMod = info.ModTime()
+		lastSize = info.Size()
+	}
+
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			info, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Equal(lastMod) && info.Size() == lastSize {
+				continue
+			}
+			lastMod = info.ModTime()
+			lastSize = info.Size()
+			onChange()
+		}
 	}
 }
 

@@ -113,22 +113,40 @@ func (p *Player) SetDLNAHooks(cli DLNAClient, discover DiscoverFunc, fetch Fetch
 	}
 }
 
+// UpdateConfig hot-reloads controller configuration without interrupting active playback.
+func (p *Player) UpdateConfig(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	p.stateMu.Lock()
+	p.cfg = cfg
+	p.stateMu.Unlock()
+}
+
+func (p *Player) getConfig() *config.Config {
+	p.stateMu.RLock()
+	cfg := p.cfg
+	p.stateMu.RUnlock()
+	return cfg
+}
+
 func (p *Player) RescanDevices(ctx context.Context) ([]dlna.Device, *dlna.Device, error) {
-	timeout := time.Duration(p.cfg.DLNA.SSDPTimeoutSec) * time.Second
-	devs, err := p.discover(ctx, p.cfg.DLNA.Interface, timeout)
+	cfg := p.getConfig()
+	timeout := time.Duration(cfg.DLNA.SSDPTimeoutSec) * time.Second
+	devs, err := p.discover(ctx, cfg.DLNA.Interface, timeout)
 	if err != nil {
 		slog.Warn("ssdp discovery returned error", "err", err)
 	}
 
-	if len(devs) == 0 && p.cfg.DLNA.LocationURL != "" {
-		if dev, ferr := p.fetchDev(ctx, p.cfg.DLNA.LocationURL); ferr == nil {
+	if len(devs) == 0 && cfg.DLNA.LocationURL != "" {
+		if dev, ferr := p.fetchDev(ctx, cfg.DLNA.LocationURL); ferr == nil {
 			devs = append(devs, dev)
 		} else {
-			slog.Warn("fallback location fetch failed", "location", p.cfg.DLNA.LocationURL, "err", ferr)
+			slog.Warn("fallback location fetch failed", "location", cfg.DLNA.LocationURL, "err", ferr)
 		}
 	}
 
-	selected := pickDevice(devs, p.cfg.DLNA.DeviceNameContains)
+	selected := pickDevice(devs, cfg.DLNA.DeviceNameContains)
 
 	p.stateMu.Lock()
 	p.allDevices = devs
@@ -211,7 +229,10 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 		}
 		stopCancel()
 		alreadyStopped = true
-		if opCtx.Err() != nil {
+		// Brief breather lets hardware DLNA players begin releasing their previous HTTP buffer cleanly.
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-opCtx.Done():
 			return opCtx.Err()
 		}
 	}
@@ -379,7 +400,7 @@ func (p *Player) prepareRendererWithRetry(ctx context.Context, dev dlna.Device, 
 }
 
 func (p *Player) sendPlayWithRetry(ctx context.Context, dev dlna.Device) error {
-	if delay := time.Duration(p.cfg.DLNA.PlayDelayMs) * time.Millisecond; delay > 0 {
+	if delay := time.Duration(p.getConfig().DLNA.PlayDelayMs) * time.Millisecond; delay > 0 {
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
@@ -402,7 +423,7 @@ func (p *Player) sendPlayWithRetry(ctx context.Context, dev dlna.Device) error {
 }
 
 func (p *Player) buildStreamURL(dev dlna.Device, channelID string) (string, error) {
-	host := strings.TrimSpace(p.cfg.AdvertiseHost)
+	host := strings.TrimSpace(p.getConfig().AdvertiseHost)
 	if host == "" {
 		ip, err := dlna.LocalIPForTarget(dev.HostIP)
 		if err != nil {

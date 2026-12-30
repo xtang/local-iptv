@@ -87,12 +87,30 @@ func NewStore(cfg config.EPGConfig, userAgent string) *Store {
 	}
 }
 
+func (s *Store) UpdateConfig(cfg config.EPGConfig, userAgent string) {
+	s.mu.Lock()
+	s.cfg = cfg
+	s.ua = userAgent
+	if len(cfg.URLs) == 0 {
+		s.byNormKey = make(map[string][]rawProgram)
+		s.lastRefresh = time.Time{}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Store) Enabled() bool {
-	return len(s.cfg.URLs) > 0
+	s.mu.RLock()
+	enabled := len(s.cfg.URLs) > 0
+	s.mu.RUnlock()
+	return enabled
 }
 
 func (s *Store) Refresh(ctx context.Context) error {
-	if !s.Enabled() {
+	s.mu.RLock()
+	urls := append([]string(nil), s.cfg.URLs...)
+	ua := s.ua
+	s.mu.RUnlock()
+	if len(urls) == 0 {
 		return nil
 	}
 
@@ -103,12 +121,12 @@ func (s *Store) Refresh(ctx context.Context) error {
 	windowStart := now.Add(-6 * time.Hour)
 	windowEnd := now.Add(36 * time.Hour)
 
-	for _, u := range s.cfg.URLs {
+	for _, u := range urls {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			continue
 		}
-		data, err := s.fetchAndParse(ctx, u, windowStart, windowEnd)
+		data, err := s.fetchAndParse(ctx, u, ua, windowStart, windowEnd)
 		if err != nil {
 			slog.Warn("failed to load epg feed", "url", u, "err", err)
 			errs = append(errs, fmt.Sprintf("%s: %v", u, err))
@@ -140,10 +158,9 @@ func (s *Store) Refresh(ctx context.Context) error {
 }
 
 func (s *Store) StartAutoRefresh(ctx context.Context) {
-	if !s.Enabled() {
-		return
-	}
+	s.mu.RLock()
 	interval := time.Duration(s.cfg.RefreshIntervalMin) * time.Minute
+	s.mu.RUnlock()
 	if interval <= 0 {
 		interval = 6 * time.Hour
 	}
@@ -155,6 +172,9 @@ func (s *Store) StartAutoRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if !s.Enabled() {
+					continue
+				}
 				if err := s.Refresh(ctx); err != nil {
 					slog.Warn("periodic epg refresh failed", "err", err)
 				}
@@ -165,22 +185,21 @@ func (s *Store) StartAutoRefresh(ctx context.Context) {
 
 // Query resolves current/next programmes and highlighted matches for the given channels at now.
 func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
-	snap := Snapshot{
-		Enabled:        s.Enabled(),
-		HighlightLabel: s.cfg.HighlightLabel,
-		ByChannel:      make(map[string]ChannelGuide),
-		Highlights:     make([]HighlightItem, 0),
-	}
-	if !s.Enabled() {
-		return snap
-	}
-
 	s.mu.RLock()
-	snap.UpdatedAt = s.lastRefresh
+	cfg := s.cfg
+	updatedAt := s.lastRefresh
 	index := s.byNormKey
 	s.mu.RUnlock()
 
-	if len(index) == 0 {
+	enabled := len(cfg.URLs) > 0
+	snap := Snapshot{
+		Enabled:        enabled,
+		HighlightLabel: cfg.HighlightLabel,
+		UpdatedAt:      updatedAt,
+		ByChannel:      make(map[string]ChannelGuide),
+		Highlights:     make([]HighlightItem, 0),
+	}
+	if !enabled || len(index) == 0 {
 		return snap
 	}
 
@@ -197,11 +216,11 @@ func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
 		for i := range progs {
 			p := progs[i]
 			if !p.Start.After(now) && p.Stop.After(now) {
-				prog := s.toProgram(p)
+				prog := toProgram(p, cfg.HighlightKeywords)
 				guide.Current = &prog
 				for j := i + 1; j < len(progs); j++ {
 					if progs[j].Start.After(now) {
-						next := s.toProgram(progs[j])
+						next := toProgram(progs[j], cfg.HighlightKeywords)
 						guide.Next = &next
 						break
 					}
@@ -209,7 +228,7 @@ func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
 				break
 			}
 			if p.Start.After(now) {
-				next := s.toProgram(p)
+				next := toProgram(progs[i], cfg.HighlightKeywords)
 				guide.Next = &next
 				break
 			}
@@ -219,12 +238,12 @@ func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
 		}
 
 		// Collect live or remaining-today highlights for this channel.
-		if len(s.cfg.HighlightKeywords) > 0 {
+		if len(cfg.HighlightKeywords) > 0 {
 			for _, p := range progs {
 				if !p.Stop.After(now) || p.Start.After(todayEnd) {
 					continue
 				}
-				if !s.matchesHighlight(p.Title) {
+				if !matchesHighlight(p.Title, cfg.HighlightKeywords) {
 					continue
 				}
 				clean := CleanTitle(p.Title)
@@ -255,22 +274,22 @@ func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
 	return snap
 }
 
-func (s *Store) toProgram(p rawProgram) Program {
+func toProgram(p rawProgram, keywords []string) Program {
 	return Program{
 		Title:      p.Title,
 		CleanTitle: CleanTitle(p.Title),
 		Start:      p.Start,
 		Stop:       p.Stop,
-		Highlight:  s.matchesHighlight(p.Title),
+		Highlight:  matchesHighlight(p.Title, keywords),
 	}
 }
 
-func (s *Store) matchesHighlight(title string) bool {
-	if len(s.cfg.HighlightKeywords) == 0 || title == "" {
+func matchesHighlight(title string, keywords []string) bool {
+	if len(keywords) == 0 || title == "" {
 		return false
 	}
 	lower := strings.ToLower(title)
-	for _, kw := range s.cfg.HighlightKeywords {
+	for _, kw := range keywords {
 		kw = strings.ToLower(strings.TrimSpace(kw))
 		if kw != "" && strings.Contains(lower, kw) {
 			return true
@@ -299,15 +318,15 @@ func lookupChannelProgs(index map[string][]rawProgram, ch channels.Channel) []ra
 	return nil
 }
 
-func (s *Store) fetchAndParse(ctx context.Context, src string, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+func (s *Store) fetchAndParse(ctx context.Context, src, ua string, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
 	var rc io.ReadCloser
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 		if err != nil {
 			return nil, err
 		}
-		if s.ua != "" {
-			req.Header.Set("User-Agent", s.ua)
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {

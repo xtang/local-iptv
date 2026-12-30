@@ -57,6 +57,13 @@ func (m *Manager) SetWatchRecorder(rec WatchRecorder) {
 	m.mu.Unlock()
 }
 
+// UpdateConfig swaps stream settings for future channel sessions without interrupting active playback.
+func (m *Manager) UpdateConfig(cfg config.StreamConfig) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.mu.Unlock()
+}
+
 // StartChannelAsync starts (or replaces) the active stream session immediately without
 // blocking for upstream readiness, allowing DLNA SetAVTransportURI to run in parallel.
 func (m *Manager) StartChannelAsync(ch channels.Channel) (*Session, error) {
@@ -69,9 +76,10 @@ func (m *Manager) StartChannelAsync(ch channels.Channel) (*Session, error) {
 
 	m.mu.Lock()
 	rec := m.recorder
+	cfg := m.cfg
 	m.mu.Unlock()
 
-	sess := newSession(m.cfg, ch, m.feedback, rec, func(s *Session) {
+	sess := newSession(cfg, ch, m.feedback, rec, func(s *Session) {
 		m.mu.Lock()
 		if m.active == s {
 			m.active = nil
@@ -257,9 +265,9 @@ func (s *Session) Subscribe() (<-chan []byte, func(), error) {
 
 	sub := &subscriber{ch: make(chan []byte, 256)}
 
-	// Replay from the latest PAT/keyframe boundary (with at least 64KB of follow-up video)
-	// so the DLNA hardware decoder fills its initial buffer and paints frame #1 immediately.
-	replay := s.keyframeReplayLocked(1536 * 1024)
+	// Replay from the latest PAT/keyframe boundary (up to 640KB) so hardware DLNA decoders
+	// paint frame #1 immediately without over-buffering old renderers on high-bitrate multicast.
+	replay := s.keyframeReplayLocked(640 * 1024)
 	for _, c := range replay {
 		select {
 		case sub.ch <- c:

@@ -49,16 +49,31 @@ func NewStore(sourcesCfg config.SourcesConfig, ipv4Only bool, userAgent string) 
 	}
 }
 
+func (s *Store) UpdateConfig(sourcesCfg config.SourcesConfig, ipv4Only bool, userAgent string) {
+	s.mu.Lock()
+	s.cfg = sourcesCfg
+	s.ipv4 = ipv4Only
+	s.ua = userAgent
+	s.failedUntil = make(map[string]time.Time)
+	s.mu.Unlock()
+}
+
 func (s *Store) Refresh(ctx context.Context) error {
+	s.mu.RLock()
+	cfg := s.cfg
+	ipv4 := s.ipv4
+	ua := s.ua
+	s.mu.RUnlock()
+
 	var allEntries []Entry
 	var errs []string
 
-	for _, src := range s.cfg.M3U {
+	for _, src := range cfg.M3U {
 		src = strings.TrimSpace(src)
 		if src == "" {
 			continue
 		}
-		entries, err := s.loadM3USource(ctx, src)
+		entries, err := s.loadM3USource(ctx, src, ipv4, ua)
 		if err != nil {
 			slog.Warn("failed to load m3u source", "source", src, "err", err)
 			errs = append(errs, fmt.Sprintf("%s: %v", src, err))
@@ -68,7 +83,7 @@ func (s *Store) Refresh(ctx context.Context) error {
 		allEntries = append(allEntries, entries...)
 	}
 
-	built := s.buildChannels(allEntries)
+	built := buildChannelsFromConfig(cfg, ipv4, allEntries)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -89,7 +104,9 @@ func (s *Store) Refresh(ctx context.Context) error {
 }
 
 func (s *Store) StartAutoRefresh(ctx context.Context) {
+	s.mu.RLock()
 	interval := time.Duration(s.cfg.RefreshIntervalMin) * time.Minute
+	s.mu.RUnlock()
 	if interval <= 0 {
 		return
 	}
@@ -159,15 +176,15 @@ func (s *Store) Status() (count int, lastRefresh time.Time, lastErr string) {
 	return len(s.channels), s.lastRefresh, s.lastErr
 }
 
-func (s *Store) loadM3USource(ctx context.Context, src string) ([]Entry, error) {
+func (s *Store) loadM3USource(ctx context.Context, src string, ipv4 bool, ua string) ([]Entry, error) {
 	var rc io.ReadCloser
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 		if err != nil {
 			return nil, err
 		}
-		if s.ua != "" {
-			req.Header.Set("User-Agent", s.ua)
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
@@ -186,10 +203,10 @@ func (s *Store) loadM3USource(ctx context.Context, src string) ([]Entry, error) 
 		rc = f
 	}
 	defer rc.Close()
-	return ParseM3U(rc, s.ipv4)
+	return ParseM3U(rc, ipv4)
 }
 
-func (s *Store) buildChannels(entries []Entry) []Channel {
+func buildChannelsFromConfig(cfg config.SourcesConfig, ipv4 bool, entries []Entry) []Channel {
 	// Index parsed entries by normalized name / tvg-name / tvg-id.
 	byKey := make(map[string][]Entry)
 	order := make([]string, 0)
@@ -207,9 +224,9 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 		}
 	}
 
-	if len(s.cfg.FavoriteChannels) > 0 {
-		out := make([]Channel, 0, len(s.cfg.FavoriteChannels))
-		for idx, fav := range s.cfg.FavoriteChannels {
+	if len(cfg.FavoriteChannels) > 0 {
+		out := make([]Channel, 0, len(cfg.FavoriteChannels))
+		for idx, fav := range cfg.FavoriteChannels {
 			id := strings.TrimSpace(fav.ID)
 			if id == "" {
 				id = fmt.Sprintf("ch%d", idx+1)
@@ -225,10 +242,10 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 				if src.URL == "" {
 					return
 				}
-				if s.ipv4 && isIPv6URL(src.URL) {
+				if ipv4 && isIPv6URL(src.URL) {
 					return
 				}
-				if checkExclude && matchesAnyPattern(src.URL, s.cfg.ExcludeURLPatterns) {
+				if checkExclude && matchesAnyPattern(src.URL, cfg.ExcludeURLPatterns) {
 					return
 				}
 				if _, dup := seenURL[src.URL]; dup {
@@ -269,13 +286,13 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 		return out
 	}
 
-	if !s.cfg.ShowAllIfNoFavorites {
+	if !cfg.ShowAllIfNoFavorites {
 		return nil
 	}
 
-	out := make([]Channel, 0, min(len(order), s.cfg.MaxChannels))
+	out := make([]Channel, 0, min(len(order), cfg.MaxChannels))
 	for i, key := range order {
-		if len(out) >= s.cfg.MaxChannels {
+		if len(out) >= cfg.MaxChannels {
 			break
 		}
 		list := byKey[key]
@@ -290,7 +307,7 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 		}
 		seen := make(map[string]struct{})
 		for _, e := range list {
-			if matchesAnyPattern(e.Source.URL, s.cfg.ExcludeURLPatterns) {
+			if matchesAnyPattern(e.Source.URL, cfg.ExcludeURLPatterns) {
 				continue
 			}
 			if _, dup := seen[e.Source.URL]; dup {

@@ -62,6 +62,12 @@ func (s *Store) ProbeAllSources(ctx context.Context) {
 		Timeout: 6 * time.Second,
 	}
 
+	s.mu.RLock()
+	ua := s.ua
+	excludePatterns := append([]string(nil), s.cfg.ExcludeURLPatterns...)
+	deprioritizePrefixes := append([]string(nil), s.cfg.DeprioritizeHostPrefixes...)
+	s.mu.RUnlock()
+
 	workers := 10
 	if len(unique) < workers {
 		workers = len(unique)
@@ -74,7 +80,7 @@ func (s *Store) ProbeAllSources(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				res := probeStreamURL(ctx, probeClient, src, s.ua, s.cfg.ExcludeURLPatterns, s.cfg.DeprioritizeHostPrefixes)
+				res := probeStreamURL(ctx, probeClient, src, ua, excludePatterns, deprioritizePrefixes)
 				mu.Lock()
 				results[src.URL] = res
 				mu.Unlock()
