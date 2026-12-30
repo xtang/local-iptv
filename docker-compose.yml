@@ -1,0 +1,13 @@
+services:
+  local-iptv:
+    build: .
+    container_name: local-iptv
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      - IPTV_CONFIG=/config/config.json
+      - IPTV_HISTORY_PATH=/data/watch_history.jsonl
+    volumes:
+      - ./configs/config.json:/config/config.json:ro
+      - ./data:/data

@@ -1,0 +1,7 @@
+.git
+.gitignore
+README.md
+LICENSE
+configs/config.json
+configs/channels.m3u
+data/

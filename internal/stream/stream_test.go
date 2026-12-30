@@ -1,0 +1,170 @@
+package stream
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"testing"
+	"time"
+
+	"local-iptv/internal/channels"
+	"local-iptv/internal/config"
+)
+
+type mapLookup map[string]channels.Channel
+
+func (m mapLookup) Get(id string) (channels.Channel, bool) {
+	ch, ok := m[id]
+	return ch, ok
+}
+
+type pipeResponseWriter struct {
+	header http.Header
+	code   int
+	pw     *io.PipeWriter
+}
+
+func (p *pipeResponseWriter) Header() http.Header { return p.header }
+func (p *pipeResponseWriter) WriteHeader(code int) {
+	p.code = code
+}
+func (p *pipeResponseWriter) Write(b []byte) (int, error) {
+	return p.pw.Write(b)
+}
+func (p *pipeResponseWriter) Flush() {}
+
+func TestStreamHeadAndLiveMPEGTSAndIdleCleanup(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed locally")
+	}
+
+	cfg := config.Default().Stream
+	cfg.IdleGraceSec = 2
+	cfg.StartTimeoutSec = 10
+
+	mgr := NewManager(cfg, nil)
+	defer mgr.StopAll()
+
+	lookup := mapLookup{
+		"bars": {
+			ID:   "bars",
+			Name: "Test Bars",
+			Sources: []config.StreamSource{
+				// First source is intentionally invalid to verify automatic failover to test://bars.
+				{URL: "/nonexistent_local_iptv_source.ts"},
+				{URL: "test://bars"},
+			},
+		},
+	}
+
+	handler := NewHandler(lookup, mgr)
+
+	// 1. HEAD request must succeed with DLNA headers WITHOUT spawning FFmpeg.
+	headRec := httptest.NewRecorder()
+	headReq := httptest.NewRequest(http.MethodHead, "http://localhost/stream/bars.ts", nil)
+	handler.ServeHTTP(headRec, headReq)
+
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("HEAD status = %d, want 200", headRec.Code)
+	}
+	if ct := headRec.Header().Get("Content-Type"); ct != "video/mp2t" {
+		t.Fatalf("HEAD Content-Type = %q, want video/mp2t", ct)
+	}
+	if tm := headRec.Header()["transferMode.dlna.org"]; len(tm) == 0 || tm[0] != "Streaming" {
+		t.Fatalf("HEAD transferMode.dlna.org = %v, want [Streaming]", tm)
+	}
+	if _, _, _, running := mgr.ActiveInfo(); running {
+		t.Fatalf("FFmpeg should NOT start on HEAD request")
+	}
+
+	// 2. GET request triggers failover from dead URL -> test://bars and streams valid MPEG-TS (0x47 sync byte).
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	pr, pw := io.Pipe()
+	rw := &pipeResponseWriter{header: make(http.Header), pw: pw}
+	getReq := httptest.NewRequest(http.MethodGet, "http://localhost/stream/bars.ts?sid=1", nil).WithContext(ctx)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.ServeHTTP(rw, getReq)
+		_ = pw.Close()
+	}()
+
+	buf := make([]byte, 16*1024)
+	n, err := io.ReadFull(pr, buf)
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	if err != nil {
+		t.Fatalf("ReadFull MPEG-TS failed (read %d bytes): %v", n, err)
+	}
+	if off := findTSSyncOffset(buf); off < 0 {
+		t.Fatalf("did not find MPEG-TS 0x47 sync byte in first %d bytes", n)
+	}
+
+	// 3. After client disconnects, session should stay briefly alive for reconnect, then cleanly stop after IdleGraceSec.
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, _, running := mgr.ActiveInfo(); !running {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	t.Fatalf("expected idle stream session to stop automatically after IdleGraceSec")
+}
+
+func TestKeyframeReplayStartsAtPAT(t *testing.T) {
+	makePacket := func(pid uint16, pusi bool, fill byte) []byte {
+		pkt := make([]byte, 188)
+		pkt[0] = 0x47
+		pkt[1] = byte((pid >> 8) & 0x1F)
+		if pusi {
+			pkt[1] |= 0x40
+		}
+		pkt[2] = byte(pid & 0xFF)
+		for i := 4; i < 188; i++ {
+			pkt[i] = fill
+		}
+		return pkt
+	}
+
+	// Build a synthetic TS stream: 10 video packets + PAT #1 + 400 video packets (~75KB) + PAT #2 + 5 video packets (~1KB).
+	var buf []byte
+	for i := 0; i < 10; i++ {
+		buf = append(buf, makePacket(0x0100, false, 0x11)...)
+	}
+	pat1Offset := len(buf)
+	buf = append(buf, makePacket(0x0000, true, 0xAA)...)
+	for i := 0; i < 400; i++ {
+		buf = append(buf, makePacket(0x0100, false, 0x22)...)
+	}
+	buf = append(buf, makePacket(0x0000, true, 0xBB)...)
+	for i := 0; i < 5; i++ {
+		buf = append(buf, makePacket(0x0100, false, 0x33)...)
+	}
+
+	s := &Session{
+		ring:      [][]byte{buf},
+		ringBytes: len(buf),
+	}
+	chunks := s.keyframeReplayLocked(1024 * 1024)
+	if len(chunks) == 0 {
+		t.Fatal("expected non-empty replay chunks")
+	}
+	first := chunks[0]
+	if first[0] != 0x47 || first[1] != 0x40 || first[2] != 0x00 || first[4] != 0xAA {
+		t.Fatalf("expected replay to start at PAT #1 (marker 0xAA, >=64KB burst), got header=%x marker=%x", first[:4], first[4])
+	}
+	total := 0
+	for _, c := range chunks {
+		total += len(c)
+	}
+	if want := len(buf) - pat1Offset; total != want {
+		t.Fatalf("replay length = %d, want %d", total, want)
+	}
+}

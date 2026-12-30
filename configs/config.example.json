@@ -1,0 +1,45 @@
+{
+  "listen_addr": ":8080",
+  "advertise_host": "",
+  "history_path": "/data/watch_history.jsonl",
+  "dlna": {
+    "device_name_contains": "",
+    "location_url": "",
+    "interface": "",
+    "ssdp_timeout_sec": 3,
+    "play_delay_ms": 50
+  },
+  "stream": {
+    "ffmpeg_path": "ffmpeg",
+    "idle_grace_sec": 12,
+    "start_timeout_sec": 6,
+    "ring_buffer_kb": 2048,
+    "transcode_audio": false,
+    "ipv4_only": true
+  },
+  "sources": {
+    "m3u": [
+      "/config/channels.m3u"
+    ],
+    "refresh_interval_min": 360,
+    "show_all_if_no_favorites": true,
+    "max_channels": 24,
+    "deprioritize_host_prefixes": [],
+    "favorite_channels": [
+      {
+        "id": "demo",
+        "name": "测试彩条 演示",
+        "section": "设备测试",
+        "manual_urls": [
+          { "url": "test://bars" }
+        ]
+      },
+      { "id": "cctv1",  "name": "CCTV-1 综合",   "section": "常用频道", "match": ["CCTV-1", "CCTV1", "CCTV-1综合"] },
+      { "id": "cctv5",  "name": "CCTV-5 体育",   "section": "体育赛事", "match": ["CCTV-5", "CCTV5", "CCTV-5体育"] },
+      { "id": "cctv5p", "name": "CCTV-5+ 赛事",  "section": "体育赛事", "match": ["CCTV-5+", "CCTV5+", "CCTV-5+体育赛事"] },
+      { "id": "cctv6",  "name": "CCTV-6 电影",   "section": "影视与综合", "match": ["CCTV-6", "CCTV6", "CCTV-6电影"] },
+      { "id": "cctv8",  "name": "CCTV-8 电视剧", "section": "影视与综合", "match": ["CCTV-8", "CCTV8", "CCTV-8电视剧"] },
+      { "id": "cctv13", "name": "CCTV-13 新闻",  "section": "常用频道", "match": ["CCTV-13", "CCTV13", "CCTV-13新闻"] }
+    ]
+  }
+}

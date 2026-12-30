@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>观看时长统计 - local-iptv</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --accent: #2563eb;
+      --green: #059669;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 16px 40px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      max-width: 860px;
+      margin-inline: auto;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 22px; }
+    .range-btns { display: flex; gap: 8px; }
+    .range-btn {
+      padding: 7px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .range-btn.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .stat-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .stat-label { font-size: 13px; color: var(--muted); }
+    .stat-val { margin-top: 4px; font-size: 24px; font-weight: 800; }
+    .live-banner {
+      display: none;
+      margin-bottom: 16px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: #d1fae5;
+      border: 1px solid #10b981;
+      color: #065f46;
+      font-weight: 700;
+    }
+    .live-banner.show { display: block; }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .panel h2 { margin: 0 0 12px; font-size: 17px; }
+    .bar-row { margin-bottom: 10px; }
+    .bar-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .bar-track {
+      height: 10px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .src-cell {
+      max-width: 240px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .empty { color: var(--muted); font-size: 14px; padding: 12px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>📺 观看时长统计</h1>
+    <div class="range-btns">
+      <button class="range-btn" data-days="7">近 7 天</button>
+      <button class="range-btn active" data-days="30">近 30 天</button>
+      <button class="range-btn" data-days="0">全部</button>
+    </div>
+  </header>
+
+  <div id="liveBanner" class="live-banner"></div>
+
+  <div class="cards">
+    <div class="stat-card">
+      <div class="stat-label">累计观看时长</div>
+      <div id="totalDur" class="stat-val">-</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">观看次数</div>
+      <div id="totalSessions" class="stat-val">-</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-label">最常看频道</div>
+      <div id="topChannel" class="stat-val">-</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>各频道累计时长</h2>
+    <div id="channelBars"></div>
+  </div>
+
+  <div class="panel">
+    <h2>按天统计</h2>
+    <div id="dayTable"></div>
+  </div>
+
+  <div class="panel">
+    <h2>最近观看记录</h2>
+    <div id="recentTable"></div>
+  </div>
+
+  <script>
+    let selectedDays = 30;
+
+    function fmtDur(sec) {
+      sec = Math.max(0, Math.round(sec || 0));
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = sec % 60;
+      if (h > 0) return h + ' 小时 ' + m + ' 分';
+      if (m > 0) return m + ' 分 ' + s + ' 秒';
+      return s + ' 秒';
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '-';
+      const d = new Date(iso);
+      const pad = n => String(n).padStart(2, '0');
+      return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    function hostOf(u) {
+      try { return new URL(u).host; } catch (_) { return u || '-'; }
+    }
+
+    async function load() {
+      const resp = await fetch('/api/history?days=' + selectedDays);
+      const data = await resp.json();
+
+      const liveBanner = document.getElementById('liveBanner');
+      if (data.active) {
+        liveBanner.textContent = '● 正在观看：' + data.active.channel_name + '（已看 ' + fmtDur(data.active.elapsed_sec) + '，源：' + hostOf(data.active.source_url) + '）';
+        liveBanner.classList.add('show');
+      } else {
+        liveBanner.classList.remove('show');
+      }
+
+      document.getElementById('totalDur').textContent = fmtDur(data.total_sec);
+      document.getElementById('totalSessions').textContent = (data.session_count || 0) + ' 次';
+      document.getElementById('topChannel').textContent = (data.by_channel && data.by_channel.length)
+        ? data.by_channel[0].channel_name : '暂无';
+
+      const barsWrap = document.getElementById('channelBars');
+      if (!data.by_channel || !data.by_channel.length) {
+        barsWrap.innerHTML = '<div class="empty">暂无观看记录</div>';
+      } else {
+        const maxSec = data.by_channel[0].total_sec || 1;
+        barsWrap.innerHTML = data.by_channel.map(c => {
+          const pct = Math.max(4, Math.round((c.total_sec / maxSec) * 100));
+          return '<div class="bar-row">' +
+            '<div class="bar-head"><span>' + c.channel_name + '</span><span>' + fmtDur(c.total_sec) + '（' + c.sessions + ' 次）</span></div>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+            '</div>';
+        }).join('');
+      }
+
+      const dayWrap = document.getElementById('dayTable');
+      if (!data.by_day || !data.by_day.length) {
+        dayWrap.innerHTML = '<div class="empty">暂无按天数据</div>';
+      } else {
+        dayWrap.innerHTML = '<table><thead><tr><th>日期</th><th>总时长</th><th>主要频道</th></tr></thead><tbody>' +
+          data.by_day.map(d => {
+            const top = d.channels.slice(0, 4).map(c => c.channel_name + ' ' + fmtDur(c.total_sec)).join('、');
+            return '<tr><td>' + d.date + '</td><td>' + fmtDur(d.total_sec) + '</td><td>' + top + '</td></tr>';
+          }).join('') + '</tbody></table>';
+      }
+
+      const recentWrap = document.getElementById('recentTable');
+      if (!data.recent || !data.recent.length) {
+        recentWrap.innerHTML = '<div class="empty">暂无记录</div>';
+      } else {
+        recentWrap.innerHTML = '<table><thead><tr><th>频道</th><th>开始时间</th><th>时长</th><th>线路主机</th></tr></thead><tbody>' +
+          data.recent.slice(0, 40).map(r =>
+            '<tr><td>' + r.channel_name + '</td><td>' + fmtTime(r.started_at) + '</td><td>' + fmtDur(r.duration_sec) + '</td><td class="src-cell" title="' + (r.source_url || '') + '">' + hostOf(r.source_url) + '</td></tr>'
+          ).join('') + '</tbody></table>';
+      }
+    }
+
+    document.querySelectorAll('.range-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedDays = Number(btn.dataset.days);
+        document.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        load();
+      });
+    });
+
+    load();
+    setInterval(load, 10000);
+  </script>
+</body>
+</html>

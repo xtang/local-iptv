@@ -1,0 +1,124 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"local-iptv/internal/channels"
+	"local-iptv/internal/config"
+	"local-iptv/internal/dlna"
+	"local-iptv/internal/stream"
+)
+
+type fakeDLNA struct {
+	mu          sync.Mutex
+	failFirst   bool
+	calls       []string
+	lastURI     string
+	setAttempts int
+}
+
+func (f *fakeDLNA) Stop(ctx context.Context, dev dlna.Device) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Stop:"+dev.ControlURL)
+	return nil
+}
+
+func (f *fakeDLNA) SetAVTransportURI(ctx context.Context, dev dlna.Device, streamURL, title, protocolInfo string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.setAttempts++
+	f.calls = append(f.calls, "SetURI:"+dev.ControlURL)
+	if f.failFirst && f.setAttempts == 1 {
+		return errors.New("connection refused (stale port)")
+	}
+	f.lastURI = streamURL
+	return nil
+}
+
+func (f *fakeDLNA) Play(ctx context.Context, dev dlna.Device) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, "Play:"+dev.ControlURL)
+	return nil
+}
+
+func TestPlayerPlayRetryAndStop(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed locally")
+	}
+
+	cfg := config.Default()
+	cfg.AdvertiseHost = "192.168.1.100"
+	cfg.ListenAddr = ":8080"
+	cfg.DLNA.PlayDelayMs = 10
+	cfg.Stream.IdleGraceSec = 5
+	cfg.Sources.FavoriteChannels = []config.FavoriteChannel{
+		{
+			ID:         "bars",
+			Name:       "测试彩条",
+			ManualURLs: []config.StreamSource{{URL: "test://bars"}},
+		},
+	}
+
+	store := channels.NewStore(cfg.Sources, true, "TestUA")
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+
+	mgr := stream.NewManager(cfg.Stream, store)
+	defer mgr.StopAll()
+
+	player := NewPlayer(cfg, store, mgr)
+
+	discCount := 0
+	fakeCli := &fakeDLNA{failFirst: true}
+	player.SetDLNAHooks(
+		fakeCli,
+		func(ctx context.Context, ifaceName string, timeout time.Duration) ([]dlna.Device, error) {
+			discCount++
+			port := "49152"
+			if discCount > 1 {
+				port = "49153" // Simulate DLNA renderer changing control port after reboot.
+			}
+			return []dlna.Device{{
+				FriendlyName: "LivingRoom-DMR",
+				HostIP:       "192.168.1.50",
+				Location:     "http://192.168.1.50:" + port + "/desc.xml",
+				ControlURL:   "http://192.168.1.50:" + port + "/ctl",
+				ServiceType:  "urn:schemas-upnp-org:service:AVTransport:1",
+			}}, nil
+		},
+		nil,
+	)
+
+	if err := player.PlayChannel(context.Background(), "bars"); err != nil {
+		t.Fatalf("PlayChannel failed: %v", err)
+	}
+
+	if discCount != 2 {
+		t.Fatalf("expected SSDP rediscovery on first SOAP failure (discCount=2), got %d", discCount)
+	}
+	if !strings.HasPrefix(fakeCli.lastURI, "http://192.168.1.100:8080/stream/bars.ts?sid=") {
+		t.Fatalf("unexpected cast URI: %s", fakeCli.lastURI)
+	}
+
+	st := player.Status()
+	if st.State != StatePlaying || st.ChannelID != "bars" || !st.StreamRunning {
+		t.Fatalf("unexpected playing status: %+v", st)
+	}
+
+	if err := player.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	st = player.Status()
+	if st.State != StateIdle || st.StreamRunning {
+		t.Fatalf("expected idle status after Stop, got %+v", st)
+	}
+}

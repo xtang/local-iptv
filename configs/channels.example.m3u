@@ -1,0 +1,9 @@
+#EXTM3U
+# Example local M3U playlist (e.g., from your ISP IPTV multicast via udpxy).
+# Copy this file to configs/channels.m3u and replace with your own legal streams.
+#
+# Example using local udpxy (http://<router-ip>:4022/rtp/<multicast-ip>:<port>):
+#EXTINF:-1 tvg-name="CCTV1" group-title="央视",CCTV-1 综合
+http://192.168.1.1:4022/rtp/239.0.0.1:8000
+#EXTINF:-1 tvg-name="CCTV5" group-title="体育",CCTV-5 体育
+http://192.168.1.1:4022/rtp/239.0.0.5:8000

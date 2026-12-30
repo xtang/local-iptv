@@ -1,0 +1,7 @@
+configs/config.json
+configs/channels.m3u
+data/
+local-iptv
+local-iptv-probe
+*.log
+.DS_Store
