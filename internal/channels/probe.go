@@ -59,7 +59,7 @@ func (s *Store) ProbeAllSources(ctx context.Context) {
 	)
 
 	probeClient := &http.Client{
-		Timeout: 4 * time.Second,
+		Timeout: 6 * time.Second,
 	}
 
 	workers := 10
@@ -74,7 +74,7 @@ func (s *Store) ProbeAllSources(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				res := probeStreamURL(ctx, probeClient, src, s.ua, s.cfg.DeprioritizeHostPrefixes)
+				res := probeStreamURL(ctx, probeClient, src, s.ua, s.cfg.ExcludeURLPatterns, s.cfg.DeprioritizeHostPrefixes)
 				mu.Lock()
 				results[src.URL] = res
 				mu.Unlock()
@@ -133,8 +133,12 @@ func (s *Store) ProbeAllSources(ctx context.Context) {
 	)
 }
 
-func probeStreamURL(ctx context.Context, client *http.Client, src config.StreamSource, defaultUA string, deprioritizePrefixes []string) probeResult {
-	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+func probeStreamURL(ctx context.Context, client *http.Client, src config.StreamSource, defaultUA string, excludePatterns, deprioritizePrefixes []string) probeResult {
+	if matchesAnyPattern(src.URL, excludePatterns) {
+		return probeResult{ok: false}
+	}
+
+	pCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, src.URL, nil)
@@ -166,6 +170,18 @@ func probeStreamURL(ctx context.Context, client *http.Client, src config.StreamS
 		return probeResult{ok: false}
 	}
 
+	// Reject sources whose HTTP 302 redirect lands on a blocked ad/trial server.
+	finalURL := src.URL
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+		if matchesAnyPattern(finalURL, excludePatterns) {
+			return probeResult{ok: false}
+		}
+	}
+
+	deprioritize := shouldDeprioritizeHost(src.URL, deprioritizePrefixes) ||
+		shouldDeprioritizeHost(finalURL, deprioritizePrefixes)
+
 	// Read a small sample to filter out HTML error pages or empty playlists.
 	buf := make([]byte, 8192)
 	n, readErr := io.ReadAtLeast(resp.Body, buf, 16)
@@ -188,7 +204,7 @@ func probeStreamURL(ctx context.Context, client *http.Client, src config.StreamS
 			return probeResult{ok: false}
 		}
 		if verifyHLSFirstEntry(pCtx, client, resp.Request.URL, sample, ua, src, 2) {
-			return probeResult{ok: true, deprioritize: shouldDeprioritizeHost(src.URL, deprioritizePrefixes), latency: time.Since(t0)}
+			return probeResult{ok: true, deprioritize: deprioritize, latency: time.Since(t0)}
 		}
 		return probeResult{ok: false}
 	}
@@ -198,9 +214,23 @@ func probeStreamURL(ctx context.Context, client *http.Client, src config.StreamS
 		bytes.HasPrefix(sample, []byte("FLV")) ||
 		strings.Contains(ct, "video/") ||
 		strings.Contains(ct, "octet-stream") {
-		return probeResult{ok: true, deprioritize: shouldDeprioritizeHost(src.URL, deprioritizePrefixes), latency: time.Since(t0)}
+		return probeResult{ok: true, deprioritize: deprioritize, latency: time.Since(t0)}
 	}
 	return probeResult{ok: false}
+}
+
+func matchesAnyPattern(rawURL string, patterns []string) bool {
+	if len(patterns) == 0 || rawURL == "" {
+		return false
+	}
+	lower := strings.ToLower(rawURL)
+	for _, p := range patterns {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p != "" && strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldDeprioritizeHost(rawURL string, prefixes []string) bool {

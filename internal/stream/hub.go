@@ -358,10 +358,14 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 		startTimeout = 8 * time.Second
 	}
 
+	const stallTimeout = 15 * time.Second
+
 	var (
 		readyReached bool
 		totalBytes   int
 		timedOut     bool
+		stalled      bool
+		stallTimer   *time.Timer
 		mu           sync.Mutex
 	)
 
@@ -373,7 +377,14 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 		}
 		mu.Unlock()
 	})
-	defer timer.Stop()
+	defer func() {
+		timer.Stop()
+		mu.Lock()
+		if stallTimer != nil {
+			stallTimer.Stop()
+		}
+		mu.Unlock()
+	}()
 
 	buf := make([]byte, chunkSize)
 	for {
@@ -386,6 +397,12 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 			if !readyReached && totalBytes >= minReadyBytes {
 				mu.Lock()
 				readyReached = true
+				stallTimer = time.AfterFunc(stallTimeout, func() {
+					mu.Lock()
+					stalled = true
+					procCancel()
+					mu.Unlock()
+				})
 				mu.Unlock()
 				timer.Stop()
 
@@ -399,6 +416,12 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 					s.feedback.MarkSourceHealthy(src.URL)
 				}
 				s.markReady(nil)
+			} else if readyReached {
+				mu.Lock()
+				if stallTimer != nil {
+					stallTimer.Reset(stallTimeout)
+				}
+				mu.Unlock()
 			}
 			s.broadcast(chunk)
 		}
@@ -407,11 +430,18 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 			waitErr := proc.Cmd.Wait()
 			mu.Lock()
 			wasTimeout := timedOut
+			wasStalled := stalled
 			wasReady := readyReached
+			if stallTimer != nil {
+				stallTimer.Stop()
+			}
 			mu.Unlock()
 
 			if wasTimeout {
 				return false, fmt.Errorf("startup timeout after %s (stderr: %s)", startTimeout, summarizeStderr(proc.Stderr.String()))
+			}
+			if wasStalled {
+				return true, fmt.Errorf("upstream stalled for %s with no video data", stallTimeout)
 			}
 			if readErr == io.EOF && waitErr == nil {
 				return wasReady, errors.New("upstream EOF")

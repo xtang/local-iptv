@@ -24,6 +24,7 @@
     "refresh_interval_min": 360,
     "show_all_if_no_favorites": true,
     "max_channels": 24,
+    "exclude_url_patterns": [],
     "deprioritize_host_prefixes": [],
     "favorite_channels": [
       {

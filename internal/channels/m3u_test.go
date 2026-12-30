@@ -96,3 +96,37 @@ http://10.0.0.1/a.m3u8
 		t.Fatalf("expected healthy source first, got %s", ch2.Sources[0].URL)
 	}
 }
+
+func TestExcludeURLPatternsDirectAndRedirect(t *testing.T) {
+	dir := t.TempDir()
+	m3uPath := filepath.Join(dir, "filter.m3u")
+	content := `#EXTM3U
+#EXTINF:-1,CCTV-5
+http://bad.example.com/live/ch.m3u8?auth=trial
+#EXTINF:-1,CCTV-5
+http://good.example.com/live/ch.m3u8
+`
+	if err := os.WriteFile(m3uPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewStore(config.SourcesConfig{
+		M3U:                []string{m3uPath},
+		ExcludeURLPatterns: []string{"auth=trial"},
+		FavoriteChannels: []config.FavoriteChannel{
+			{ID: "cctv5", Name: "CCTV-5", Match: []string{"CCTV-5"}},
+		},
+	}, true, "TestUA")
+
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	ch, ok := store.Get("cctv5")
+	if !ok || len(ch.Sources) != 1 || ch.Sources[0].URL != "http://good.example.com/live/ch.m3u8" {
+		t.Fatalf("expected trial ad URL filtered out, got %+v", ch.Sources)
+	}
+
+	if !matchesAnyPattern("http://198.51.100.10:88/applive/102.m3u8", []string{"/applive/"}) {
+		t.Fatal("expected /applive/ pattern to match")
+	}
+}

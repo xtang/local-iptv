@@ -221,11 +221,14 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 				TranscodeAudio: fav.TranscodeAudio,
 			}
 			seenURL := make(map[string]struct{})
-			addSrc := func(src config.StreamSource) {
+			addSrc := func(src config.StreamSource, checkExclude bool) {
 				if src.URL == "" {
 					return
 				}
 				if s.ipv4 && isIPv6URL(src.URL) {
+					return
+				}
+				if checkExclude && matchesAnyPattern(src.URL, s.cfg.ExcludeURLPatterns) {
 					return
 				}
 				if _, dup := seenURL[src.URL]; dup {
@@ -236,7 +239,7 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 			}
 
 			for _, manual := range fav.ManualURLs {
-				addSrc(manual)
+				addSrc(manual, false)
 			}
 
 			matchNames := fav.Match
@@ -255,7 +258,7 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 					if ch.Group == "" && e.Group != "" {
 						ch.Group = e.Group
 					}
-					addSrc(e.Source)
+					addSrc(e.Source, true)
 				}
 			}
 			ch.SourceCount = len(ch.Sources)
@@ -287,6 +290,9 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 		}
 		seen := make(map[string]struct{})
 		for _, e := range list {
+			if matchesAnyPattern(e.Source.URL, s.cfg.ExcludeURLPatterns) {
+				continue
+			}
 			if _, dup := seen[e.Source.URL]; dup {
 				continue
 			}
@@ -294,7 +300,9 @@ func (s *Store) buildChannels(entries []Entry) []Channel {
 			ch.Sources = append(ch.Sources, e.Source)
 		}
 		ch.SourceCount = len(ch.Sources)
-		out = append(out, ch)
+		if ch.SourceCount > 0 {
+			out = append(out, ch)
+		}
 	}
 	return out
 }
