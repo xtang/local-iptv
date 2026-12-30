@@ -16,6 +16,7 @@ import (
 	"local-iptv/internal/channels"
 	"local-iptv/internal/config"
 	"local-iptv/internal/controller"
+	"local-iptv/internal/epg"
 	"local-iptv/internal/history"
 	"local-iptv/internal/stream"
 	"local-iptv/internal/web"
@@ -42,6 +43,16 @@ func main() {
 	}
 	go store.ProbeAllSources(ctx)
 	store.StartAutoRefresh(ctx)
+
+	epgStore := epg.NewStore(cfg.EPG, cfg.Stream.UserAgent)
+	if epgStore.Enabled() {
+		go func() {
+			if err := epgStore.Refresh(ctx); err != nil {
+				slog.Warn("initial epg refresh failed", "err", err)
+			}
+		}()
+		epgStore.StartAutoRefresh(ctx)
+	}
 
 	histStore, err := history.NewStore(cfg.HistoryPath)
 	if err != nil {
@@ -95,6 +106,14 @@ func main() {
 		}
 		go store.ProbeAllSources(ctx)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "channels": len(store.List())})
+	})
+
+	mux.HandleFunc("/api/epg", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, epgStore.Query(time.Now(), store.List()))
 	})
 
 	mux.HandleFunc("/api/history", func(w http.ResponseWriter, r *http.Request) {

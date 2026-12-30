@@ -34,6 +34,9 @@ flowchart LR
 * **频道聚合与故障自动切换**
   * 支持本地 M3U 文件与远程 M3U URL，自动归一化合并同名频道为多备用源，支持按需音频转码 AAC（解决 AC3/MP2 有画无声问题）。
   * 后台并发 HLS 切片级探活测速，失效源自动冷却降权并无缝切换备用源。
+* **XMLTV 节目单（EPG）与重点赛事提醒**
+  * 支持配置标准 XMLTV（`.xml` / `.xml.gz`）节目单，在频道按键下方精简展示当前正在播出的节目名，告别“开盲盒”。
+  * 支持自定义关键词提醒（如乒乓球、WTT、足球等）：命中正在播出的节目时顶部弹出醒目一键直达卡片，命中今日稍后节目时显示简洁时间预告，无匹配时自动隐藏不干扰界面。
 * **持久化观看时长统计 (`/stats` & `/api/history`)**
   * 独立于老人遥控页，持久化记录每个频道的有效观看时长、按天汇总与实际使用线路至 `data/watch_history.jsonl`。
 * **零外部 Go 依赖 & 开箱即测**
@@ -99,6 +102,9 @@ docker compose up -d --build
 | `stream.ipv4_only` | `true` | 过滤纯 IPv6 字面量流地址；若宿主机具备公网 IPv6 可设为 `false` |
 | `sources.m3u` | `[]` | M3U 本地路径或 HTTP/HTTPS URL 列表 |
 | `sources.favorite_channels` | `[]` | 展示在遥控首页的精选频道顺序、分组（`section`）、别名匹配（`match`）及手动高优源（`manual_urls`） |
+| `epg.urls` | `[]` | 可选 XMLTV（`.xml` / `.xml.gz`）节目单地址列表，留空则关闭节目表展示 |
+| `epg.highlight_label` | `重点节目` | 命中高亮关键词时顶部提醒卡与角标显示的标签文字（如 `乒乓球`） |
+| `epg.highlight_keywords` | `[]` | 节目名高亮提醒关键词列表（不区分大小写，如 `["乒乓", "WTT"]`） |
 
 ---
 
@@ -125,6 +131,7 @@ docker exec local-iptv local-iptv-probe cast -url test://bars -transcode-audio
 * `GET /stats`：观看时长统计可视化页面
 * `GET /stream/{id}.ts`（支持 `HEAD` / `GET`）：MPEG-TS 直播代理流
 * `GET /api/channels`：频道列表
+* `GET /api/epg`：当前在播节目与今日高亮预告（XMLTV EPG）
 * `POST /api/channels/refresh`：无感后台刷新并重测频道源
 * `GET /api/status`：当前播放状态与已发现的 DLNA 设备
 * `POST /api/play`（`{"id": "cctv1"}`）：切换并投屏指定频道

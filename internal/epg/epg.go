@@ -1,0 +1,483 @@
+package epg
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"local-iptv/internal/channels"
+	"local-iptv/internal/config"
+)
+
+type Program struct {
+	Title      string    `json:"title"`
+	CleanTitle string    `json:"clean_title"`
+	Start      time.Time `json:"start"`
+	Stop       time.Time `json:"stop"`
+	Highlight  bool      `json:"highlight,omitempty"`
+}
+
+type ChannelGuide struct {
+	Current *Program `json:"current,omitempty"`
+	Next    *Program `json:"next,omitempty"`
+}
+
+type HighlightItem struct {
+	ChannelID   string    `json:"channel_id"`
+	ChannelName string    `json:"channel_name"`
+	Title       string    `json:"title"`
+	CleanTitle  string    `json:"clean_title"`
+	Start       time.Time `json:"start"`
+	Stop        time.Time `json:"stop"`
+	Live        bool      `json:"live"`
+}
+
+type Snapshot struct {
+	Enabled        bool                    `json:"enabled"`
+	HighlightLabel string                  `json:"highlight_label,omitempty"`
+	UpdatedAt      time.Time               `json:"updated_at,omitempty"`
+	ByChannel      map[string]ChannelGuide `json:"by_channel"`
+	Highlights     []HighlightItem         `json:"highlights"`
+}
+
+type rawProgram struct {
+	Title string
+	Start time.Time
+	Stop  time.Time
+}
+
+type Store struct {
+	cfg    config.EPGConfig
+	ua     string
+	client *http.Client
+
+	mu          sync.RWMutex
+	byNormKey   map[string][]rawProgram
+	lastRefresh time.Time
+}
+
+var titlePrefixPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^实况录像[（(][^）)]*[）)]\s*[-—:：]?\s*`),
+	regexp.MustCompile(`^实况录像\s*[-—:：]\s*`),
+	regexp.MustCompile(`^奥林匹克典藏\s*[-—:：]\s*`),
+	regexp.MustCompile(`^国际足球赛场\s*[-—:：]\s*`),
+	regexp.MustCompile(`^顶级赛事\s*[-—:：]\s*`),
+	regexp.MustCompile(`^赛事集锦\s*[-—:：]\s*`),
+}
+
+func NewStore(cfg config.EPGConfig, userAgent string) *Store {
+	return &Store{
+		cfg:       cfg,
+		ua:        userAgent,
+		client:    &http.Client{Timeout: 25 * time.Second},
+		byNormKey: make(map[string][]rawProgram),
+	}
+}
+
+func (s *Store) Enabled() bool {
+	return len(s.cfg.URLs) > 0
+}
+
+func (s *Store) Refresh(ctx context.Context) error {
+	if !s.Enabled() {
+		return nil
+	}
+
+	merged := make(map[string][]rawProgram)
+	var errs []string
+
+	now := time.Now()
+	windowStart := now.Add(-6 * time.Hour)
+	windowEnd := now.Add(36 * time.Hour)
+
+	for _, u := range s.cfg.URLs {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		data, err := s.fetchAndParse(ctx, u, windowStart, windowEnd)
+		if err != nil {
+			slog.Warn("failed to load epg feed", "url", u, "err", err)
+			errs = append(errs, fmt.Sprintf("%s: %v", u, err))
+			continue
+		}
+		addedCh := 0
+		for k, progs := range data {
+			if _, exists := merged[k]; !exists && len(progs) > 0 {
+				sort.Slice(progs, func(i, j int) bool {
+					return progs[i].Start.Before(progs[j].Start)
+				})
+				merged[k] = progs
+				addedCh++
+			}
+		}
+		slog.Info("loaded epg feed", "url", u, "channels_added", addedCh)
+	}
+
+	if len(merged) == 0 && len(errs) > 0 {
+		return fmt.Errorf("all epg feeds failed: %s", strings.Join(errs, "; "))
+	}
+
+	s.mu.Lock()
+	s.byNormKey = merged
+	s.lastRefresh = time.Now()
+	s.mu.Unlock()
+	slog.Info("epg schedule ready", "indexed_keys", len(merged))
+	return nil
+}
+
+func (s *Store) StartAutoRefresh(ctx context.Context) {
+	if !s.Enabled() {
+		return
+	}
+	interval := time.Duration(s.cfg.RefreshIntervalMin) * time.Minute
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := s.Refresh(ctx); err != nil {
+					slog.Warn("periodic epg refresh failed", "err", err)
+				}
+			}
+		}
+	}()
+}
+
+// Query resolves current/next programmes and highlighted matches for the given channels at now.
+func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
+	snap := Snapshot{
+		Enabled:        s.Enabled(),
+		HighlightLabel: s.cfg.HighlightLabel,
+		ByChannel:      make(map[string]ChannelGuide),
+		Highlights:     make([]HighlightItem, 0),
+	}
+	if !s.Enabled() {
+		return snap
+	}
+
+	s.mu.RLock()
+	snap.UpdatedAt = s.lastRefresh
+	index := s.byNormKey
+	s.mu.RUnlock()
+
+	if len(index) == 0 {
+		return snap
+	}
+
+	todayEnd := time.Date(now.Year(), now.Month(), now.Day(), 23, 59, 59, 0, now.Location())
+	seenHighlight := make(map[string]struct{})
+
+	for _, ch := range chans {
+		progs := lookupChannelProgs(index, ch)
+		if len(progs) == 0 {
+			continue
+		}
+
+		var guide ChannelGuide
+		for i := range progs {
+			p := progs[i]
+			if !p.Start.After(now) && p.Stop.After(now) {
+				prog := s.toProgram(p)
+				guide.Current = &prog
+				if i+1 < len(progs) {
+					next := s.toProgram(progs[i+1])
+					guide.Next = &next
+				}
+				break
+			}
+			if p.Start.After(now) {
+				next := s.toProgram(p)
+				guide.Next = &next
+				break
+			}
+		}
+		if guide.Current != nil || guide.Next != nil {
+			snap.ByChannel[ch.ID] = guide
+		}
+
+		// Collect live or remaining-today highlights for this channel.
+		if len(s.cfg.HighlightKeywords) > 0 {
+			for _, p := range progs {
+				if !p.Stop.After(now) || p.Start.After(todayEnd) {
+					continue
+				}
+				if !s.matchesHighlight(p.Title) {
+					continue
+				}
+				clean := CleanTitle(p.Title)
+				dedupKey := p.Start.Format("15:04") + "|" + strings.ToLower(clean)
+				if _, dup := seenHighlight[dedupKey]; dup {
+					continue
+				}
+				seenHighlight[dedupKey] = struct{}{}
+				snap.Highlights = append(snap.Highlights, HighlightItem{
+					ChannelID:   ch.ID,
+					ChannelName: ch.Name,
+					Title:       p.Title,
+					CleanTitle:  clean,
+					Start:       p.Start,
+					Stop:        p.Stop,
+					Live:        !p.Start.After(now) && p.Stop.After(now),
+				})
+			}
+		}
+	}
+
+	sort.Slice(snap.Highlights, func(i, j int) bool {
+		if snap.Highlights[i].Live != snap.Highlights[j].Live {
+			return snap.Highlights[i].Live
+		}
+		return snap.Highlights[i].Start.Before(snap.Highlights[j].Start)
+	})
+	return snap
+}
+
+func (s *Store) toProgram(p rawProgram) Program {
+	return Program{
+		Title:      p.Title,
+		CleanTitle: CleanTitle(p.Title),
+		Start:      p.Start,
+		Stop:       p.Stop,
+		Highlight:  s.matchesHighlight(p.Title),
+	}
+}
+
+func (s *Store) matchesHighlight(title string) bool {
+	if len(s.cfg.HighlightKeywords) == 0 || title == "" {
+		return false
+	}
+	lower := strings.ToLower(title)
+	for _, kw := range s.cfg.HighlightKeywords {
+		kw = strings.ToLower(strings.TrimSpace(kw))
+		if kw != "" && strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupChannelProgs(index map[string][]rawProgram, ch channels.Channel) []rawProgram {
+	candidates := []string{
+		channels.NormalizeName(ch.Name),
+		channels.NormalizeName(ch.ID),
+	}
+	// Handle common CHC naming variant between M3U and EPG ("CHC家庭影院" <-> "CHC家庭电影").
+	if strings.Contains(ch.Name, "家庭影院") {
+		candidates = append(candidates, channels.NormalizeName(strings.ReplaceAll(ch.Name, "家庭影院", "家庭电影")))
+	}
+	for _, k := range candidates {
+		if k == "" {
+			continue
+		}
+		if progs, ok := index[k]; ok && len(progs) > 0 {
+			return progs
+		}
+	}
+	return nil
+}
+
+func (s *Store) fetchAndParse(ctx context.Context, src string, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+	var rc io.ReadCloser
+	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+		if err != nil {
+			return nil, err
+		}
+		if s.ua != "" {
+			req.Header.Set("User-Agent", s.ua)
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("http %d", resp.StatusCode)
+		}
+		rc = resp.Body
+	} else {
+		f, err := os.Open(src)
+		if err != nil {
+			return nil, err
+		}
+		rc = f
+	}
+	defer rc.Close()
+
+	return ParseXMLTV(rc, winStart, winEnd)
+}
+
+// ParseXMLTV streams an XMLTV feed (plain XML or gzip-compressed) and indexes programmes by normalized channel name.
+func ParseXMLTV(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	magic, err := br.Peek(2)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+
+	var xmlReader io.Reader = br
+	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("gzip reader: %w", err)
+		}
+		defer gz.Close()
+		xmlReader = gz
+	}
+
+	dec := xml.NewDecoder(xmlReader)
+	idToKeys := make(map[string][]string)
+	out := make(map[string][]rawProgram)
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("decode xmltv: %w", err)
+		}
+
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+
+		switch se.Name.Local {
+		case "channel":
+			var c struct {
+				ID           string   `xml:"id,attr"`
+				DisplayNames []string `xml:"display-name"`
+			}
+			if err := dec.DecodeElement(&c, &se); err != nil {
+				continue
+			}
+			keys := extractChannelKeys(c.ID, c.DisplayNames)
+			if len(keys) > 0 && c.ID != "" {
+				idToKeys[c.ID] = keys
+			}
+
+		case "programme":
+			var p struct {
+				Start   string `xml:"start,attr"`
+				Stop    string `xml:"stop,attr"`
+				Channel string `xml:"channel,attr"`
+				Title   string `xml:"title"`
+			}
+			if err := dec.DecodeElement(&p, &se); err != nil {
+				continue
+			}
+			title := strings.TrimSpace(p.Title)
+			if title == "" {
+				continue
+			}
+			start, ok1 := parseXMLTVTime(p.Start)
+			stop, ok2 := parseXMLTVTime(p.Stop)
+			if !ok1 || !ok2 || !stop.After(start) {
+				continue
+			}
+			if !winStart.IsZero() && stop.Before(winStart) {
+				continue
+			}
+			if !winEnd.IsZero() && start.After(winEnd) {
+				continue
+			}
+
+			keys := idToKeys[p.Channel]
+			if len(keys) == 0 {
+				if k := channels.NormalizeName(p.Channel); k != "" {
+					keys = []string{k}
+				}
+			}
+			rp := rawProgram{Title: title, Start: start, Stop: stop}
+			for _, k := range keys {
+				out[k] = append(out[k], rp)
+			}
+		}
+	}
+	return out, nil
+}
+
+func extractChannelKeys(id string, names []string) []string {
+	seen := make(map[string]struct{})
+	var keys []string
+	add := func(s string) {
+		k := channels.NormalizeName(s)
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			keys = append(keys, k)
+		}
+	}
+	add(id)
+	for _, n := range names {
+		add(n)
+		// Some Chinese EPGs pack aliases separated by "-" (e.g. "CCTV5+-体育赛事").
+		if strings.Contains(n, "-") && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(n)), "CCTV-") {
+			for _, part := range strings.Split(n, "-") {
+				part = strings.TrimSpace(part)
+				if len([]rune(part)) >= 3 {
+					add(part)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func parseXMLTVTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		"20060102150405 -0700",
+		"20060102150405-0700",
+		"200601021504 -0700",
+	}
+	for _, l := range layouts {
+		if t, err := time.Parse(l, s); err == nil {
+			return t, true
+		}
+	}
+	// Fallback without timezone offset: interpret in local time.
+	if len(s) >= 14 {
+		if t, err := time.ParseInLocation("20060102150405", s[:14], time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// CleanTitle trims verbose broadcast prefixes so titles stay short and legible on mobile buttons.
+func CleanTitle(title string) string {
+	s := strings.TrimSpace(title)
+	for _, re := range titlePrefixPatterns {
+		s = re.ReplaceAllString(s, "")
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return strings.TrimSpace(title)
+	}
+	return s
+}

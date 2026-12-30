@@ -41,5 +41,11 @@
       { "id": "cctv8",  "name": "CCTV-8 电视剧", "section": "影视与综合", "match": ["CCTV-8", "CCTV8", "CCTV-8电视剧"] },
       { "id": "cctv13", "name": "CCTV-13 新闻",  "section": "常用频道", "match": ["CCTV-13", "CCTV13", "CCTV-13新闻"] }
     ]
+  },
+  "epg": {
+    "urls": [],
+    "refresh_interval_min": 360,
+    "highlight_label": "重点赛事",
+    "highlight_keywords": []
   }
 }

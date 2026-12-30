@@ -15,6 +15,14 @@ type Config struct {
 	DLNA          DLNAConfig    `json:"dlna"`
 	Stream        StreamConfig  `json:"stream"`
 	Sources       SourcesConfig `json:"sources"`
+	EPG           EPGConfig     `json:"epg"`
+}
+
+type EPGConfig struct {
+	URLs               []string `json:"urls"`
+	RefreshIntervalMin int      `json:"refresh_interval_min"`
+	HighlightLabel     string   `json:"highlight_label,omitempty"`
+	HighlightKeywords  []string `json:"highlight_keywords,omitempty"`
 }
 
 type DLNAConfig struct {
@@ -82,6 +90,10 @@ func Default() *Config {
 			RefreshIntervalMin:   360,
 			ShowAllIfNoFavorites: true,
 			MaxChannels:          30,
+		},
+		EPG: EPGConfig{
+			RefreshIntervalMin: 360,
+			HighlightLabel:     "重点节目",
 		},
 	}
 }
@@ -164,6 +176,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Sources.MaxChannels <= 0 {
 		cfg.Sources.MaxChannels = def.Sources.MaxChannels
+	}
+	if cfg.EPG.RefreshIntervalMin <= 0 {
+		cfg.EPG.RefreshIntervalMin = def.EPG.RefreshIntervalMin
+	}
+	if cfg.EPG.HighlightLabel == "" {
+		cfg.EPG.HighlightLabel = def.EPG.HighlightLabel
 	}
 }
 

@@ -172,6 +172,61 @@
       color: #991b1b;
     }
 
+    /* 顶部重点赛事/乒乓球极简提醒卡（无节目时完全隐藏） */
+    .hl-wrap {
+      display: none;
+      margin: 12px 14px 2px;
+      border-radius: 16px;
+      background: #fffbeb;
+      border: 3px solid #f59e0b;
+      padding: 12px 14px;
+      box-shadow: 0 3px 10px rgba(245, 158, 11, 0.16);
+    }
+    .hl-wrap.show { display: block; }
+    .hl-wrap.live-card {
+      background: linear-gradient(135deg, #fef3c7, #fde68a);
+      border-color: #d97706;
+      cursor: pointer;
+    }
+    .hl-wrap.live-card:active {
+      transform: scale(0.98);
+    }
+    .hl-head {
+      font-size: 19px;
+      font-weight: 900;
+      color: #92400e;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .hl-cta {
+      font-size: 15px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #d97706;
+      color: #ffffff;
+      flex-shrink: 0;
+    }
+    .hl-list {
+      margin-top: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .hl-item {
+      font-size: 17px;
+      font-weight: 700;
+      color: #78350f;
+      line-height: 1.35;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    body.xl-mode .hl-head { font-size: 22px; }
+    body.xl-mode .hl-item { font-size: 20px; }
+
     /* 分区导航快速跳转 */
     .quick-nav {
       display: flex;
@@ -247,14 +302,15 @@
     }
 
     .ch-btn {
+      position: relative;
       appearance: none;
       border: 3px solid var(--border);
       border-bottom-width: 6px;
       border-radius: 20px;
       background: var(--card);
       color: var(--text);
-      min-height: 96px;
-      padding: 14px 10px;
+      min-height: 100px;
+      padding: 14px 10px 12px;
       text-align: center;
       display: flex;
       flex-direction: column;
@@ -264,6 +320,12 @@
       cursor: pointer;
       box-shadow: 0 3px 8px rgba(15, 23, 42, 0.08);
       transition: transform 0.07s ease, background 0.15s ease, border-color 0.15s ease;
+      overflow: hidden;
+    }
+
+    .ch-btn.has-hl {
+      border-color: #f59e0b;
+      background: #fffdf5;
     }
 
     .ch-btn:active {
@@ -272,36 +334,87 @@
     }
 
     .ch-main {
-      font-size: 25px;
+      font-size: 24px;
       font-weight: 900;
       line-height: 1.2;
       letter-spacing: 0.3px;
     }
 
     .ch-sub {
-      font-size: 18px;
+      font-size: 17px;
       font-weight: 700;
       color: var(--muted);
       line-height: 1.2;
     }
 
+    /* 单行精简当前节目名：安静、清晰、不喧宾夺主 */
+    .ch-prog {
+      display: none;
+      width: 100%;
+      margin-top: 3px;
+      padding: 0 2px;
+      font-size: 14px;
+      font-weight: 600;
+      color: #475569;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      line-height: 1.3;
+    }
+    .ch-prog.show { display: block; }
+    .ch-btn.has-hl .ch-prog { color: #b45309; font-weight: 800; }
+
+    .ch-hl-tag {
+      display: none;
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #f59e0b;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 900;
+      line-height: 1.2;
+    }
+    .ch-btn.has-hl .ch-hl-tag { display: inline-block; }
+
     body.xl-mode .ch-btn {
-      min-height: 104px;
+      min-height: 108px;
       flex-direction: row;
       justify-content: space-between;
-      padding: 18px 22px;
+      padding: 18px 20px;
       text-align: left;
     }
     body.xl-mode .ch-text {
       display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+      min-width: 0;
+      flex: 1;
+    }
+    body.xl-mode .ch-title-row {
+      display: flex;
       align-items: baseline;
-      gap: 10px;
+      gap: 8px;
       flex-wrap: wrap;
     }
-    body.xl-mode .ch-main { font-size: 31px; }
-    body.xl-mode .ch-sub { font-size: 22px; }
+    body.xl-mode .ch-main { font-size: 30px; }
+    body.xl-mode .ch-sub { font-size: 21px; }
+    body.xl-mode .ch-prog { font-size: 18px; }
+    body.xl-mode .ch-hl-tag { font-size: 14px; padding: 3px 9px; }
 
     .ch-text {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .ch-title-row {
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -315,6 +428,7 @@
       border-radius: 999px;
       font-size: 15px;
       font-weight: 800;
+      flex-shrink: 0;
     }
 
     /* 正在切换状态：高对比深蓝实底白字 */
@@ -323,7 +437,8 @@
       background: var(--primary);
       color: #ffffff;
     }
-    .ch-btn.switching .ch-sub { color: #dbeafe; }
+    .ch-btn.switching .ch-sub,
+    .ch-btn.switching .ch-prog { color: #dbeafe; }
     .ch-btn.switching .ch-badge {
       background: rgba(255, 255, 255, 0.22);
       color: #ffffff;
@@ -336,7 +451,8 @@
       color: #ffffff;
       box-shadow: 0 6px 16px rgba(4, 120, 87, 0.32);
     }
-    .ch-btn.playing .ch-sub { color: #d1fae5; }
+    .ch-btn.playing .ch-sub,
+    .ch-btn.playing .ch-prog { color: #d1fae5; }
     .ch-btn.playing .ch-badge {
       background: #ffffff;
       color: var(--playing-dark);
@@ -415,6 +531,7 @@
   </header>
 
   <div id="noticeBanner" class="notice-banner"></div>
+  <div id="highlightCard" class="hl-wrap"></div>
   <nav id="quickNav" class="quick-nav"></nav>
 
   <main>
@@ -429,6 +546,7 @@
   <script>
     let channels = [];
     let currentStatus = null;
+    let currentEPG = null;
     let pendingChannelId = null;
 
     const connDot = document.getElementById('connDot');
@@ -436,6 +554,7 @@
     const nowBar = document.getElementById('nowBar');
     const nowText = document.getElementById('nowText');
     const noticeBanner = document.getElementById('noticeBanner');
+    const highlightCard = document.getElementById('highlightCard');
     const quickNav = document.getElementById('quickNav');
     const sectionsWrap = document.getElementById('sectionsWrap');
     const emptyHint = document.getElementById('emptyHint');
@@ -648,22 +767,35 @@
           const textWrap = document.createElement('div');
           textWrap.className = 'ch-text';
 
+          const titleRow = document.createElement('div');
+          titleRow.className = 'ch-title-row';
+
           const mainEl = document.createElement('span');
           mainEl.className = 'ch-main';
           mainEl.textContent = parts.main;
-          textWrap.appendChild(mainEl);
+          titleRow.appendChild(mainEl);
 
           if (parts.sub) {
             const subEl = document.createElement('span');
             subEl.className = 'ch-sub';
             subEl.textContent = parts.sub;
-            textWrap.appendChild(subEl);
+            titleRow.appendChild(subEl);
           }
+
+          textWrap.appendChild(titleRow);
+
+          const progEl = document.createElement('span');
+          progEl.className = 'ch-prog';
+          textWrap.appendChild(progEl);
+
+          const hlTag = document.createElement('span');
+          hlTag.className = 'ch-hl-tag';
 
           const badgeEl = document.createElement('span');
           badgeEl.className = 'ch-badge';
           badgeEl.style.display = 'none';
 
+          btn.appendChild(hlTag);
           btn.appendChild(textWrap);
           btn.appendChild(badgeEl);
 
@@ -676,6 +808,104 @@
       });
 
       updateActiveButtonStates();
+      applyEPGToUI();
+    }
+
+    function fmtClock(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      const pad = n => String(n).padStart(2, '0');
+      return pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+
+    async function loadEPG() {
+      try {
+        currentEPG = await fetchJSON('/api/epg');
+        applyEPGToUI();
+      } catch (_) {}
+    }
+
+    function applyEPGToUI() {
+      if (!currentEPG || !currentEPG.enabled) {
+        highlightCard.className = 'hl-wrap';
+        return;
+      }
+
+      const label = currentEPG.highlight_label || '重点节目';
+      const byCh = currentEPG.by_channel || {};
+
+      // 更新每个频道按钮上的单行“正在播”节目名与高亮角标
+      for (const btn of sectionsWrap.querySelectorAll('.ch-btn')) {
+        const id = btn.dataset.id;
+        const guide = byCh[id];
+        const progEl = btn.querySelector('.ch-prog');
+        const hlTag = btn.querySelector('.ch-hl-tag');
+
+        btn.classList.remove('has-hl');
+        if (guide && guide.current && guide.current.clean_title) {
+          progEl.textContent = guide.current.clean_title;
+          progEl.classList.add('show');
+          if (guide.current.highlight) {
+            btn.classList.add('has-hl');
+            hlTag.textContent = '🏓 ' + label;
+          }
+        } else {
+          progEl.textContent = '';
+          progEl.classList.remove('show');
+        }
+      }
+
+      // 顶部极简提醒卡：仅当今天有命中关键词的节目时显示，绝不刷屏
+      const hls = currentEPG.highlights || [];
+      if (!hls.length) {
+        highlightCard.className = 'hl-wrap';
+        highlightCard.innerHTML = '';
+        highlightCard.onclick = null;
+        return;
+      }
+
+      const liveItem = hls.find(x => x.live);
+      highlightCard.textContent = '';
+
+      const head = document.createElement('div');
+      head.className = 'hl-head';
+      const headTitle = document.createElement('span');
+      head.appendChild(headTitle);
+
+      const list = document.createElement('div');
+      list.className = 'hl-list';
+
+      if (liveItem) {
+        highlightCard.className = 'hl-wrap show live-card';
+        headTitle.textContent = '🏓 正在播' + label + '：' + liveItem.channel_name;
+
+        const cta = document.createElement('span');
+        cta.className = 'hl-cta';
+        cta.textContent = '点此直接看';
+        head.appendChild(cta);
+
+        const row = document.createElement('div');
+        row.className = 'hl-item';
+        row.textContent = liveItem.clean_title;
+        list.appendChild(row);
+
+        highlightCard.onclick = () => playChannel(liveItem.channel_id);
+      } else {
+        highlightCard.className = 'hl-wrap show';
+        headTitle.textContent = '🏓 今日' + label + '预告';
+
+        for (const it of hls.slice(0, 2)) {
+          const row = document.createElement('div');
+          row.className = 'hl-item';
+          row.textContent = fmtClock(it.start) + '  ' + it.channel_name + ' · ' + it.clean_title;
+          list.appendChild(row);
+        }
+
+        highlightCard.onclick = null;
+      }
+
+      highlightCard.appendChild(head);
+      highlightCard.appendChild(list);
     }
 
     function updateActiveButtonStates() {
@@ -758,7 +988,9 @@
 
     loadChannels();
     loadStatus();
+    loadEPG();
     setInterval(loadStatus, 3000);
+    setInterval(loadEPG, 60000);
   </script>
 </body>
 </html>
