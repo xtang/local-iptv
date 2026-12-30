@@ -83,3 +83,43 @@ func TestParseXMLTVGzipAndQueryHighlights(t *testing.T) {
 		t.Fatalf("expected upcoming cctv5 highlight second, got: %+v", snap.Highlights[1])
 	}
 }
+
+func TestParseXMLTVDeduplicatesChannelKeys(t *testing.T) {
+	xmlData := `<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <channel id="10"><display-name>CCTV5+</display-name></channel>
+  <channel id="11"><display-name>CCTV5+ HD</display-name></channel>
+  <programme start="20261230100000 +0800" stop="20261230110000 +0800" channel="10">
+    <title>首播 2026乒乓球超级联赛</title>
+  </programme>
+  <programme start="20261230110000 +0800" stop="20261230120000 +0800" channel="10">
+    <title>赛场直击-网球公开赛</title>
+  </programme>
+  <programme start="20261230100000 +0800" stop="20261230110000 +0800" channel="11">
+    <title>重复频道节目</title>
+  </programme>
+</tv>`
+
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 30, 10, 30, 0, 0, loc)
+	parsed, err := ParseXMLTV(bytes.NewBufferString(xmlData), now.Add(-6*time.Hour), now.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("ParseXMLTV failed: %v", err)
+	}
+	if len(parsed["cctv5+"]) != 2 {
+		t.Fatalf("expected 2 non-duplicated programmes for cctv5+, got %d", len(parsed["cctv5+"]))
+	}
+
+	st := NewStore(config.EPGConfig{URLs: []string{"memory"}}, "TestUA")
+	st.byNormKey = parsed
+	snap := st.Query(now, []channels.Channel{{ID: "cctv5p", Name: "CCTV-5+ 体育赛事"}})
+	g := snap.ByChannel["cctv5+"]
+	_ = g
+	gp := snap.ByChannel["cctv5p"]
+	if gp.Current == nil || gp.Current.CleanTitle != "2026乒乓球超级联赛" {
+		t.Fatalf("unexpected current: %+v", gp.Current)
+	}
+	if gp.Next == nil || gp.Next.CleanTitle != "网球公开赛" || !gp.Next.Start.After(now) {
+		t.Fatalf("unexpected next: %+v", gp.Next)
+	}
+}

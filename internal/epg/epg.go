@@ -70,10 +70,12 @@ type Store struct {
 var titlePrefixPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`^实况录像[（(][^）)]*[）)]\s*[-—:：]?\s*`),
 	regexp.MustCompile(`^实况录像\s*[-—:：]\s*`),
+	regexp.MustCompile(`^赛场直击\s*[-—:：]\s*`),
 	regexp.MustCompile(`^奥林匹克典藏\s*[-—:：]\s*`),
 	regexp.MustCompile(`^国际足球赛场\s*[-—:：]\s*`),
 	regexp.MustCompile(`^顶级赛事\s*[-—:：]\s*`),
 	regexp.MustCompile(`^赛事集锦\s*[-—:：]\s*`),
+	regexp.MustCompile(`^(?:首播|重播|直播)\s+`),
 }
 
 func NewStore(cfg config.EPGConfig, userAgent string) *Store {
@@ -197,9 +199,12 @@ func (s *Store) Query(now time.Time, chans []channels.Channel) Snapshot {
 			if !p.Start.After(now) && p.Stop.After(now) {
 				prog := s.toProgram(p)
 				guide.Current = &prog
-				if i+1 < len(progs) {
-					next := s.toProgram(progs[i+1])
-					guide.Next = &next
+				for j := i + 1; j < len(progs); j++ {
+					if progs[j].Start.After(now) {
+						next := s.toProgram(progs[j])
+						guide.Next = &next
+						break
+					}
 				}
 				break
 			}
@@ -344,8 +349,14 @@ func ParseXMLTV(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgra
 	}
 
 	dec := xml.NewDecoder(xmlReader)
-	idToKeys := make(map[string][]string)
-	out := make(map[string][]rawProgram)
+	type xmlChanMeta struct {
+		id        string
+		primary   []string
+		secondary []string
+	}
+	var chanOrder []string
+	chanMeta := make(map[string]*xmlChanMeta)
+	byID := make(map[string][]rawProgram)
 
 	for {
 		tok, err := dec.Token()
@@ -370,10 +381,19 @@ func ParseXMLTV(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgra
 			if err := dec.DecodeElement(&c, &se); err != nil {
 				continue
 			}
-			keys := extractChannelKeys(c.ID, c.DisplayNames)
-			if len(keys) > 0 && c.ID != "" {
-				idToKeys[c.ID] = keys
+			if c.ID == "" {
+				continue
 			}
+			primary, secondary := extractChannelKeys(c.ID, c.DisplayNames)
+			if len(primary) == 0 && len(secondary) == 0 {
+				continue
+			}
+			if _, exists := chanMeta[c.ID]; !exists {
+				chanOrder = append(chanOrder, c.ID)
+				chanMeta[c.ID] = &xmlChanMeta{id: c.ID}
+			}
+			chanMeta[c.ID].primary = append(chanMeta[c.ID].primary, primary...)
+			chanMeta[c.ID].secondary = append(chanMeta[c.ID].secondary, secondary...)
 
 		case "programme":
 			var p struct {
@@ -386,7 +406,7 @@ func ParseXMLTV(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgra
 				continue
 			}
 			title := strings.TrimSpace(p.Title)
-			if title == "" {
+			if title == "" || p.Channel == "" {
 				continue
 			}
 			start, ok1 := parseXMLTVTime(p.Start)
@@ -401,48 +421,87 @@ func ParseXMLTV(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgra
 				continue
 			}
 
-			keys := idToKeys[p.Channel]
-			if len(keys) == 0 {
-				if k := channels.NormalizeName(p.Channel); k != "" {
-					keys = []string{k}
+			if _, exists := chanMeta[p.Channel]; !exists {
+				chanOrder = append(chanOrder, p.Channel)
+				k := channels.NormalizeName(p.Channel)
+				var prim []string
+				if k != "" {
+					prim = []string{k}
 				}
+				chanMeta[p.Channel] = &xmlChanMeta{id: p.Channel, primary: prim}
 			}
-			rp := rawProgram{Title: title, Start: start, Stop: stop}
-			for _, k := range keys {
-				out[k] = append(out[k], rp)
+			byID[p.Channel] = append(byID[p.Channel], rawProgram{Title: title, Start: start, Stop: stop})
+		}
+	}
+
+	// Keep one clean timeline per normalized channel key so duplicate XMLTV channel IDs
+	// never interleave or duplicate programmes.
+	out := make(map[string][]rawProgram)
+	for _, id := range chanOrder {
+		progs := byID[id]
+		if len(progs) == 0 {
+			continue
+		}
+		for _, k := range chanMeta[id].primary {
+			if _, exists := out[k]; !exists {
+				out[k] = progs
+			}
+		}
+	}
+	for _, id := range chanOrder {
+		progs := byID[id]
+		if len(progs) == 0 {
+			continue
+		}
+		for _, k := range chanMeta[id].secondary {
+			if _, exists := out[k]; !exists {
+				out[k] = progs
 			}
 		}
 	}
 	return out, nil
 }
 
-func extractChannelKeys(id string, names []string) []string {
-	seen := make(map[string]struct{})
-	var keys []string
-	add := func(s string) {
+func extractChannelKeys(id string, names []string) (primary []string, secondary []string) {
+	seenPrim := make(map[string]struct{})
+	seenSec := make(map[string]struct{})
+	addPrim := func(s string) {
 		k := channels.NormalizeName(s)
 		if k == "" {
 			return
 		}
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			keys = append(keys, k)
+		if _, ok := seenPrim[k]; !ok {
+			seenPrim[k] = struct{}{}
+			primary = append(primary, k)
 		}
 	}
-	add(id)
+	addSec := func(s string) {
+		k := channels.NormalizeName(s)
+		if k == "" {
+			return
+		}
+		if _, ok := seenPrim[k]; ok {
+			return
+		}
+		if _, ok := seenSec[k]; !ok {
+			seenSec[k] = struct{}{}
+			secondary = append(secondary, k)
+		}
+	}
+	addPrim(id)
 	for _, n := range names {
-		add(n)
+		addPrim(n)
 		// Some Chinese EPGs pack aliases separated by "-" (e.g. "CCTV5+-体育赛事").
 		if strings.Contains(n, "-") && !strings.HasPrefix(strings.ToUpper(strings.TrimSpace(n)), "CCTV-") {
 			for _, part := range strings.Split(n, "-") {
 				part = strings.TrimSpace(part)
 				if len([]rune(part)) >= 3 {
-					add(part)
+					addSec(part)
 				}
 			}
 		}
 	}
-	return keys
+	return primary, secondary
 }
 
 func parseXMLTVTime(raw string) (time.Time, bool) {
