@@ -3,6 +3,7 @@ package channels
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -34,6 +35,7 @@ type Store struct {
 	channels    []Channel
 	byID        map[string]Channel
 	failedUntil map[string]time.Time
+	catalogSig  string
 	lastRefresh time.Time
 	lastErr     string
 }
@@ -97,6 +99,7 @@ func (s *Store) Refresh(ctx context.Context) error {
 	for _, ch := range built {
 		s.byID[ch.ID] = ch
 	}
+	s.catalogSig = computeCatalogSignature(built)
 	s.lastRefresh = time.Now()
 	s.lastErr = strings.Join(errs, "; ")
 	slog.Info("channel catalog ready", "channels", len(built))
@@ -174,6 +177,27 @@ func (s *Store) Status() (count int, lastRefresh time.Time, lastErr string) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.channels), s.lastRefresh, s.lastErr
+}
+
+// CatalogSignature returns a deterministic fingerprint of the current visible channel list
+// (ID, name, section order) so web clients can auto-refresh when channels are added, removed, or renamed.
+func (s *Store) CatalogSignature() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.catalogSig
+}
+
+func computeCatalogSignature(chs []Channel) string {
+	h := fnv.New64a()
+	for _, ch := range chs {
+		_, _ = h.Write([]byte(ch.ID))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(ch.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(ch.Group))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return fmt.Sprintf("%016x", h.Sum64())
 }
 
 func (s *Store) loadM3USource(ctx context.Context, src string, ipv4 bool, ua string) ([]Entry, error) {

@@ -36,6 +36,7 @@ type Status struct {
 	Device         *dlna.Device  `json:"device,omitempty"`
 	Devices        []dlna.Device `json:"devices,omitempty"`
 	ChannelCount   int           `json:"channel_count"`
+	CatalogVersion string        `json:"catalog_version,omitempty"`
 	LastError      string        `json:"last_error,omitempty"`
 	UpdatedAt      time.Time     `json:"updated_at"`
 }
@@ -302,11 +303,17 @@ func (p *Player) Stop(ctx context.Context) error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
+	activeChID, _, _, wasRunning := p.streams.ActiveInfo()
 	p.streams.StopAll()
 
 	p.stateMu.RLock()
 	dev := p.activeDevice
+	prevID := p.channelID
+	prevName := p.channelName
 	p.stateMu.RUnlock()
+	if prevID == "" {
+		prevID = activeChID
+	}
 
 	if dev != nil {
 		stopCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -317,6 +324,7 @@ func (p *Player) Stop(ctx context.Context) error {
 	}
 
 	p.setState(StateIdle, "", "", "")
+	slog.Info("playback stopped", "channel_id", prevID, "channel", prevName, "was_running", wasRunning)
 	return nil
 }
 
@@ -344,6 +352,7 @@ func (p *Player) Status() Status {
 	st.StreamClients = clients
 	st.StreamRunning = running
 	st.ChannelCount, _, _ = p.store.Status()
+	st.CatalogVersion = p.store.CatalogSignature()
 
 	// Self-heal: if the renderer is actively pulling a stream (e.g. a Play SOAP call timed out
 	// right before the dongle connected), reflect playing instead of showing a stale error banner.

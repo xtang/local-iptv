@@ -548,6 +548,8 @@
     let currentStatus = null;
     let currentEPG = null;
     let pendingChannelId = null;
+    let lastCatalogVersion = null;
+    let catalogReloading = false;
 
     const connDot = document.getElementById('connDot');
     const connText = document.getElementById('connText');
@@ -628,15 +630,37 @@
       try {
         const data = await fetchJSON('/api/channels');
         channels = data.channels || [];
+        if (data.catalog_version) {
+          lastCatalogVersion = data.catalog_version;
+        }
         renderChannels();
       } catch (err) {
         showNotice('频道列表加载失败，请检查家里 Wi-Fi', true);
       }
     }
 
+    async function refreshCatalogSilently() {
+      if (catalogReloading) return;
+      catalogReloading = true;
+      try {
+        await Promise.all([loadChannels(), loadEPG()]);
+      } finally {
+        catalogReloading = false;
+      }
+    }
+
     async function loadStatus() {
       try {
         currentStatus = await fetchJSON('/api/status');
+        const nextVer = currentStatus && currentStatus.catalog_version;
+        if (nextVer) {
+          if (lastCatalogVersion !== null && nextVer !== lastCatalogVersion) {
+            lastCatalogVersion = nextVer;
+            refreshCatalogSilently();
+          } else if (lastCatalogVersion === null) {
+            lastCatalogVersion = nextVer;
+          }
+        }
         renderStatus();
         updateActiveButtonStates();
       } catch (err) {
@@ -938,6 +962,7 @@
       renderStatus();
       updateActiveButtonStates();
 
+      let postNotice = null;
       try {
         await fetchJSON('/api/play', {
           method: 'POST',
@@ -946,13 +971,21 @@
         });
       } catch (err) {
         if (pendingChannelId === id) {
-          showNotice(friendlyError(err.message), true);
+          if (err && err.message && err.message.includes('not found')) {
+            refreshCatalogSilently();
+            postNotice = { msg: '频道列表刚刚更新，已为您自动刷新，请重新点选。', isErr: false };
+          } else {
+            postNotice = { msg: friendlyError(err.message), isErr: true };
+          }
         }
       } finally {
         if (pendingChannelId === id) {
           pendingChannelId = null;
         }
         await loadStatus();
+        if (postNotice) {
+          showNotice(postNotice.msg, postNotice.isErr);
+        }
       }
     }
 
@@ -991,6 +1024,12 @@
     loadEPG();
     setInterval(loadStatus, 3000);
     setInterval(loadEPG, 60000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        loadStatus();
+        loadEPG();
+      }
+    });
   </script>
 </body>
 </html>

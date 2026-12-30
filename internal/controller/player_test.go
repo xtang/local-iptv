@@ -122,6 +122,10 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 	if st.State != StatePlaying || st.ChannelID != "bars" || !st.StreamRunning {
 		t.Fatalf("unexpected playing status: %+v", st)
 	}
+	if st.CatalogVersion == "" {
+		t.Fatalf("expected non-empty CatalogVersion in status")
+	}
+	initialCatalogVer := st.CatalogVersion
 
 	// Verify status self-heals from StateError if a renderer connects and streams anyway.
 	ch, _ := store.Get("bars")
@@ -146,5 +150,20 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 	st = player.Status()
 	if st.State != StateIdle || st.StreamRunning {
 		t.Fatalf("expected idle status after Stop, got %+v", st)
+	}
+
+	// Verify CatalogVersion changes after a hot-reload alters the channel list.
+	updatedSources := cfg.Sources
+	updatedSources.FavoriteChannels = append(append([]config.FavoriteChannel(nil), cfg.Sources.FavoriteChannels...), config.FavoriteChannel{
+		ID:         "bars2",
+		Name:       "测试彩条2",
+		ManualURLs: []config.StreamSource{{URL: "test://bars"}},
+	})
+	store.UpdateConfig(updatedSources, true, "TestUA")
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("second Refresh failed: %v", err)
+	}
+	if nextVer := player.Status().CatalogVersion; nextVer == "" || nextVer == initialCatalogVer {
+		t.Fatalf("expected CatalogVersion to change after catalog update, stayed %q", nextVer)
 	}
 }

@@ -68,11 +68,30 @@ func main() {
 	player := controller.NewPlayer(cfg, store, streamMgr)
 
 	// Hot-reload channels, EPG, and runtime settings without interrupting active TV playback.
-	var reloadMu sync.Mutex
+	var (
+		reloadMu      sync.Mutex
+		cfgStatMu     sync.Mutex
+		cfgLastMod    time.Time
+		cfgLastSize   int64
+	)
+	recordConfigStat := func() {
+		if strings.TrimSpace(*cfgPath) == "" {
+			return
+		}
+		if info, err := os.Stat(*cfgPath); err == nil {
+			cfgStatMu.Lock()
+			cfgLastMod = info.ModTime()
+			cfgLastSize = info.Size()
+			cfgStatMu.Unlock()
+		}
+	}
+	recordConfigStat()
+
 	reloadConfig := func(rCtx context.Context, trigger string) (int, error) {
 		reloadMu.Lock()
 		defer reloadMu.Unlock()
 
+		recordConfigStat()
 		newCfg, err := config.Load(*cfgPath)
 		if err != nil {
 			slog.Warn("config hot-reload rejected (keeping previous config)", "trigger", trigger, "err", err)
@@ -120,7 +139,16 @@ func main() {
 
 	// Automatically hot-reload when the config file changes on disk (works cleanly across Docker bind mounts).
 	if strings.TrimSpace(*cfgPath) != "" {
-		go watchConfigFile(ctx, *cfgPath, func() {
+		go watchConfigFile(ctx, *cfgPath, func(mod time.Time, size int64) bool {
+			cfgStatMu.Lock()
+			changed := !mod.Equal(cfgLastMod) || size != cfgLastSize
+			if changed {
+				cfgLastMod = mod
+				cfgLastSize = size
+			}
+			cfgStatMu.Unlock()
+			return changed
+		}, func() {
 			rCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 			_, _ = reloadConfig(rCtx, "file-watch")
 			cancel()
@@ -150,9 +178,10 @@ func main() {
 		}
 		_, refreshedAt, lastErr := store.Status()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"channels":     store.List(),
-			"refreshed_at": refreshedAt,
-			"last_error":   lastErr,
+			"channels":        store.List(),
+			"catalog_version": store.CatalogSignature(),
+			"refreshed_at":    refreshedAt,
+			"last_error":      lastErr,
 		})
 	})
 
@@ -307,14 +336,7 @@ func main() {
 	}
 }
 
-func watchConfigFile(ctx context.Context, path string, onChange func()) {
-	var lastMod time.Time
-	var lastSize int64
-	if info, err := os.Stat(path); err == nil {
-		lastMod = info.ModTime()
-		lastSize = info.Size()
-	}
-
+func watchConfigFile(ctx context.Context, path string, isChanged func(time.Time, int64) bool, onChange func()) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -326,11 +348,9 @@ func watchConfigFile(ctx context.Context, path string, onChange func()) {
 			if err != nil {
 				continue
 			}
-			if info.ModTime().Equal(lastMod) && info.Size() == lastSize {
+			if !isChanged(info.ModTime(), info.Size()) {
 				continue
 			}
-			lastMod = info.ModTime()
-			lastSize = info.Size()
 			onChange()
 		}
 	}
