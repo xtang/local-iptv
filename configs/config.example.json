@@ -7,11 +7,11 @@
     "location_url": "",
     "interface": "",
     "ssdp_timeout_sec": 3,
-    "play_delay_ms": 50
+    "play_delay_ms": 250
   },
   "stream": {
     "ffmpeg_path": "ffmpeg",
-    "idle_grace_sec": 12,
+    "idle_grace_sec": 25,
     "start_timeout_sec": 6,
     "ring_buffer_kb": 2048,
     "transcode_audio": false,

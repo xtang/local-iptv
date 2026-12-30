@@ -75,12 +75,12 @@ func Default() *Config {
 		HistoryPath: "/data/watch_history.jsonl",
 		DLNA: DLNAConfig{
 			SSDPTimeoutSec: 3,
-			PlayDelayMs:    50,
+			PlayDelayMs:    250,
 		},
 		Stream: StreamConfig{
 			FFmpegPath:      "ffmpeg",
 			UserAgent:       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-			IdleGraceSec:    12,
+			IdleGraceSec:    25,
 			StartTimeoutSec: 8,
 			RingBufferKB:    2048,
 			TranscodeAudio:  false,

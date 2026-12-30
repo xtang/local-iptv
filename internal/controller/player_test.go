@@ -16,11 +16,13 @@ import (
 )
 
 type fakeDLNA struct {
-	mu          sync.Mutex
-	failFirst   bool
-	calls       []string
-	lastURI     string
-	setAttempts int
+	mu            sync.Mutex
+	failFirst     bool
+	failFirstPlay bool
+	calls         []string
+	lastURI       string
+	setAttempts   int
+	playAttempts  int
 }
 
 func (f *fakeDLNA) Stop(ctx context.Context, dev dlna.Device) error {
@@ -45,7 +47,11 @@ func (f *fakeDLNA) SetAVTransportURI(ctx context.Context, dev dlna.Device, strea
 func (f *fakeDLNA) Play(ctx context.Context, dev dlna.Device) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.playAttempts++
 	f.calls = append(f.calls, "Play:"+dev.ControlURL)
+	if f.failFirstPlay && f.playAttempts == 1 {
+		return errors.New("soap Play failed: http 500: UPnP 701 (Transition not available)")
+	}
 	return nil
 }
 
@@ -78,7 +84,7 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 	player := NewPlayer(cfg, store, mgr)
 
 	discCount := 0
-	fakeCli := &fakeDLNA{failFirst: true}
+	fakeCli := &fakeDLNA{failFirst: true, failFirstPlay: true}
 	player.SetDLNAHooks(
 		fakeCli,
 		func(ctx context.Context, ifaceName string, timeout time.Duration) ([]dlna.Device, error) {
@@ -105,6 +111,9 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 	if discCount != 2 {
 		t.Fatalf("expected SSDP rediscovery on first SOAP failure (discCount=2), got %d", discCount)
 	}
+	if fakeCli.playAttempts != 2 {
+		t.Fatalf("expected Play retry on transient 701 error (playAttempts=2), got %d", fakeCli.playAttempts)
+	}
 	if !strings.HasPrefix(fakeCli.lastURI, "http://192.168.1.100:8080/stream/bars.ts?sid=") {
 		t.Fatalf("unexpected cast URI: %s", fakeCli.lastURI)
 	}
@@ -112,6 +121,23 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 	st := player.Status()
 	if st.State != StatePlaying || st.ChannelID != "bars" || !st.StreamRunning {
 		t.Fatalf("unexpected playing status: %+v", st)
+	}
+
+	// Verify status self-heals from StateError if a renderer connects and streams anyway.
+	ch, _ := store.Get("bars")
+	sess, err := mgr.GetOrStart(context.Background(), ch)
+	if err != nil {
+		t.Fatalf("GetOrStart failed: %v", err)
+	}
+	_, unsub, err := sess.Subscribe()
+	if err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+	player.setState(StateError, "bars", "测试彩条", "投屏播放失败: timeout")
+	healed := player.Status()
+	unsub()
+	if healed.State != StatePlaying || healed.LastError != "" || healed.ChannelID != "bars" {
+		t.Fatalf("expected status self-heal to StatePlaying when client is streaming, got %+v", healed)
 	}
 
 	if err := player.Stop(context.Background()); err != nil {

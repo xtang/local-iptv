@@ -151,6 +151,7 @@ func main() {
 			return
 		}
 		if err := player.PlayChannel(r.Context(), strings.TrimSpace(req.ID)); err != nil {
+			slog.Warn("play request failed", "channel", req.ID, "err", err)
 			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}

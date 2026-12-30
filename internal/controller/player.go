@@ -170,7 +170,7 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 	}
 
 	// Cancel any in-flight switch immediately so rapid button taps don't pile up.
-	opCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	opCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	p.replaceActiveCancel(cancel)
 	defer cancel()
 
@@ -199,8 +199,25 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 		return err
 	}
 
-	// 2. Start FFmpeg upstream pre-warm asynchronously in parallel with DLNA SetAVTransportURI!
-	// This overlaps the dongle's ~2s SetAVTransportURI/HEAD setup with FFmpeg's initial HLS fetch.
+	// 2. If another channel is currently streaming, ask the DLNA renderer to Stop gracefully
+	// BEFORE killing the previous HTTP stream. Otherwise strict hardware renderers see an abrupt
+	// network EOF on their active player and stall for 2-17s tearing down the old decoder.
+	_, _, _, wasRunning := p.streams.ActiveInfo()
+	alreadyStopped := false
+	if wasRunning {
+		stopCtx, stopCancel := context.WithTimeout(opCtx, 3*time.Second)
+		if stopErr := p.dlnaCli.Stop(stopCtx, dev); stopErr != nil {
+			slog.Debug("pre-switch dlna stop returned non-fatal error", "err", stopErr)
+		}
+		stopCancel()
+		alreadyStopped = true
+		if opCtx.Err() != nil {
+			return opCtx.Err()
+		}
+	}
+
+	// 3. Start FFmpeg upstream pre-warm asynchronously in parallel with DLNA SetAVTransportURI!
+	// This overlaps the dongle's SetAVTransportURI/HEAD setup with FFmpeg's initial HLS fetch.
 	sess, err := p.streams.StartChannelAsync(ch)
 	if err != nil {
 		p.setState(StateError, ch.ID, ch.Name, "直播源暂时不可用: "+err.Error())
@@ -212,8 +229,8 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 		readyCh <- sess.WaitReady(opCtx)
 	}()
 
-	// 3. Push Stop + SetAVTransportURI to DLNA renderer while FFmpeg warms up (with SSDP retry on error).
-	castDev, setErr := p.prepareRendererWithRetry(opCtx, dev, streamURL, ch.Name)
+	// 4. Push SetAVTransportURI to DLNA renderer while FFmpeg warms up (with SSDP retry on error).
+	castDev, setErr := p.prepareRendererWithRetry(opCtx, dev, streamURL, ch.Name, alreadyStopped)
 
 	// Wait for FFmpeg readiness so we never tell the dongle to Play an unready/dead source.
 	streamErr := <-readyCh
@@ -232,6 +249,7 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 		if opCtx.Err() != nil {
 			return opCtx.Err()
 		}
+		slog.Warn("DLNA SetAVTransportURI failed", "channel", ch.Name, "device", castDev.FriendlyName, "err", setErr)
 		p.setState(StateError, ch.ID, ch.Name, "投屏指令失败: "+setErr.Error())
 		return setErr
 	}
@@ -241,12 +259,13 @@ func (p *Player) PlayChannel(reqCtx context.Context, channelID string) error {
 		return opCtx.Err()
 	}
 
-	// 4. Send Play (small configurable delay for strict renderers).
-	if err := p.sendPlayWithDelay(opCtx, castDev); err != nil {
+	// 5. Send Play (with configurable delay and one automatic retry for busy renderers).
+	if err := p.sendPlayWithRetry(opCtx, castDev); err != nil {
 		sess.Stop()
 		if opCtx.Err() != nil {
 			return opCtx.Err()
 		}
+		slog.Warn("DLNA Play failed", "channel", ch.Name, "device", castDev.FriendlyName, "err", err)
 		p.setState(StateError, ch.ID, ch.Name, "投屏播放失败: "+err.Error())
 		return err
 	}
@@ -299,11 +318,22 @@ func (p *Player) Status() Status {
 	}
 	p.stateMu.RUnlock()
 
-	_, srcURL, clients, running := p.streams.ActiveInfo()
+	activeChID, srcURL, clients, running := p.streams.ActiveInfo()
 	st.ActiveSource = srcURL
 	st.StreamClients = clients
 	st.StreamRunning = running
 	st.ChannelCount, _, _ = p.store.Status()
+
+	// Self-heal: if the renderer is actively pulling a stream (e.g. a Play SOAP call timed out
+	// right before the dongle connected), reflect playing instead of showing a stale error banner.
+	if (st.State == StateError || st.State == StateIdle) && running && clients > 0 && activeChID != "" {
+		st.State = StatePlaying
+		st.ChannelID = activeChID
+		if ch, ok := p.store.Get(activeChID); ok {
+			st.ChannelName = ch.Name
+		}
+		st.LastError = ""
+	}
 
 	// If we thought we were playing, but the stream has cleanly stopped after idle timeout (e.g. TV turned off), reflect idle.
 	if st.State == StatePlaying && !running {
@@ -328,9 +358,11 @@ func (p *Player) ensureDevice(ctx context.Context) (dlna.Device, error) {
 	return *found, nil
 }
 
-func (p *Player) prepareRendererWithRetry(ctx context.Context, dev dlna.Device, streamURL, title string) (dlna.Device, error) {
-	// Best-effort Stop first; many renderers return UPnP 701 if already stopped.
-	_ = p.dlnaCli.Stop(ctx, dev)
+func (p *Player) prepareRendererWithRetry(ctx context.Context, dev dlna.Device, streamURL, title string, alreadyStopped bool) (dlna.Device, error) {
+	if !alreadyStopped {
+		// Best-effort Stop first; many renderers return UPnP 701 if already stopped.
+		_ = p.dlnaCli.Stop(ctx, dev)
+	}
 
 	err := p.dlnaCli.SetAVTransportURI(ctx, dev, streamURL, title, dlna.DefaultMPEGTSProtocolInfo)
 	if err == nil || ctx.Err() != nil {
@@ -346,13 +378,25 @@ func (p *Player) prepareRendererWithRetry(ctx context.Context, dev dlna.Device, 
 	return *refreshed, p.dlnaCli.SetAVTransportURI(ctx, *refreshed, streamURL, title, dlna.DefaultMPEGTSProtocolInfo)
 }
 
-func (p *Player) sendPlayWithDelay(ctx context.Context, dev dlna.Device) error {
+func (p *Player) sendPlayWithRetry(ctx context.Context, dev dlna.Device) error {
 	if delay := time.Duration(p.cfg.DLNA.PlayDelayMs) * time.Millisecond; delay > 0 {
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+
+	err := p.dlnaCli.Play(ctx, dev)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+
+	slog.Warn("DLNA Play failed, retrying once after short delay", "device", dev.FriendlyName, "err", err)
+	select {
+	case <-time.After(350 * time.Millisecond):
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	return p.dlnaCli.Play(ctx, dev)
 }
