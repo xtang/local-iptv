@@ -283,6 +283,11 @@ func buildChannelsFromConfig(cfg config.SourcesConfig, ipv4 bool, entries []Entr
 				addSrc(manual, false)
 			}
 
+			manualOnly := len(ch.Sources) > 0 && cfg.PreferManualOnly
+			if fav.ManualOnly != nil && len(ch.Sources) > 0 {
+				manualOnly = *fav.ManualOnly
+			}
+
 			matchNames := fav.Match
 			if len(matchNames) == 0 {
 				matchNames = []string{fav.Name}
@@ -299,7 +304,9 @@ func buildChannelsFromConfig(cfg config.SourcesConfig, ipv4 bool, entries []Entr
 					if ch.Group == "" && e.Group != "" {
 						ch.Group = e.Group
 					}
-					addSrc(e.Source, true)
+					if !manualOnly {
+						addSrc(e.Source, true)
+					}
 				}
 			}
 			ch.SourceCount = len(ch.Sources)

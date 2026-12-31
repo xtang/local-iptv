@@ -49,6 +49,7 @@ type SourcesConfig struct {
 	FavoriteChannels         []FavoriteChannel `json:"favorite_channels"`
 	ShowAllIfNoFavorites     bool              `json:"show_all_if_no_favorites"`
 	MaxChannels              int               `json:"max_channels"`
+	PreferManualOnly         bool              `json:"prefer_manual_only,omitempty"`
 	ExcludeURLPatterns       []string          `json:"exclude_url_patterns,omitempty"`
 	DeprioritizeHostPrefixes []string          `json:"deprioritize_host_prefixes,omitempty"`
 }
@@ -59,6 +60,7 @@ type FavoriteChannel struct {
 	Section        string         `json:"section,omitempty"`
 	Match          []string       `json:"match"`
 	ManualURLs     []StreamSource `json:"manual_urls,omitempty"`
+	ManualOnly     *bool          `json:"manual_only,omitempty"`
 	TranscodeAudio *bool          `json:"transcode_audio,omitempty"`
 }
 

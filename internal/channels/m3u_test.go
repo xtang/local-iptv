@@ -130,3 +130,67 @@ http://good.example.com/live/ch.m3u8
 		t.Fatal("expected /applive/ pattern to match")
 	}
 }
+
+func TestPreferManualOnlyAndPerChannelOverride(t *testing.T) {
+	dir := t.TempDir()
+	m3uPath := filepath.Join(dir, "manual.m3u")
+	content := `#EXTM3U
+#EXTINF:-1 tvg-logo="http://example.com/c5.png",CCTV-5
+http://public.example.com/cctv5.m3u8
+#EXTINF:-1 tvg-logo="http://example.com/c5p.png",CCTV-5+
+http://public.example.com/cctv5p.m3u8
+#EXTINF:-1 tvg-logo="http://example.com/local.png",LocalTV
+http://public.example.com/local.m3u8
+`
+	if err := os.WriteFile(m3uPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	allowPublic := false
+	store := NewStore(config.SourcesConfig{
+		M3U:              []string{m3uPath},
+		PreferManualOnly: true,
+		FavoriteChannels: []config.FavoriteChannel{
+			{
+				ID:         "cctv5",
+				Name:       "CCTV-5",
+				Match:      []string{"CCTV-5"},
+				ManualURLs: []config.StreamSource{{URL: "http://192.0.2.10:4022/rtp/239.0.0.1:8000"}},
+			},
+			{
+				ID:         "cctv5p",
+				Name:       "CCTV-5+",
+				Match:      []string{"CCTV-5+"},
+				ManualURLs: []config.StreamSource{{URL: "http://192.0.2.10:4022/rtp/239.0.0.2:8000"}},
+				ManualOnly: &allowPublic,
+			},
+			{
+				ID:    "local",
+				Name:  "LocalTV",
+				Match: []string{"LocalTV"},
+			},
+		},
+	}, true, "TestUA")
+
+	if err := store.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+
+	c5, ok := store.Get("cctv5")
+	if !ok || len(c5.Sources) != 1 || c5.Sources[0].URL != "http://192.0.2.10:4022/rtp/239.0.0.1:8000" {
+		t.Fatalf("expected cctv5 to keep manual URL only, got %+v", c5.Sources)
+	}
+	if c5.Logo != "http://example.com/c5.png" {
+		t.Fatalf("expected logo preserved from M3U metadata, got %q", c5.Logo)
+	}
+
+	c5p, ok := store.Get("cctv5p")
+	if !ok || len(c5p.Sources) != 2 {
+		t.Fatalf("expected manual_only=false override to include public fallback, got %+v", c5p.Sources)
+	}
+
+	loc, ok := store.Get("local")
+	if !ok || len(loc.Sources) != 1 || loc.Sources[0].URL != "http://public.example.com/local.m3u8" {
+		t.Fatalf("expected channel without manual URLs to still use M3U sources, got %+v", loc.Sources)
+	}
+}
