@@ -174,14 +174,23 @@ func TestBuildFFmpegArgsVideoTranscode(t *testing.T) {
 	cfg := config.Default().Stream
 	src := config.StreamSource{URL: "http://192.0.2.10:4022/rtp/239.0.0.1:8000"}
 
-	// 1. Default passthrough keeps low_delay and -c copy.
-	passArgs := strings.Join(buildFFmpegArgs(cfg, src, false, false), " ")
+	// 1. Default passthrough keeps low_delay, -c copy, and no -allowed_extensions.
+	passArgs := strings.Join(buildFFmpegArgs(cfg, src, "", false, false), " ")
 	if !strings.Contains(passArgs, "-c copy") || !strings.Contains(passArgs, "-flags low_delay") {
 		t.Fatalf("unexpected passthrough args: %s", passArgs)
 	}
+	if strings.Contains(passArgs, "-allowed_extensions") {
+		t.Fatalf("passthrough should not enable allowed_extensions: %s", passArgs)
+	}
 
-	// 2. CPU software video transcode (no VAAPI device configured).
-	swArgs := strings.Join(buildFFmpegArgs(cfg, src, false, true), " ")
+	// 2. Explicit input_format=hls adds -f hls -allowed_extensions ALL only when opted in.
+	hlsArgs := strings.Join(buildFFmpegArgs(cfg, src, "hls", true, false), " ")
+	if !strings.Contains(hlsArgs, "-f hls -allowed_extensions ALL -i "+src.URL) {
+		t.Fatalf("expected explicit hls format args, got: %s", hlsArgs)
+	}
+
+	// 3. CPU software video transcode (no VAAPI device configured).
+	swArgs := strings.Join(buildFFmpegArgs(cfg, src, "", false, true), " ")
 	if !strings.Contains(swArgs, "-c:v libx264") || !strings.Contains(swArgs, "-probesize 4M") || !strings.Contains(swArgs, "-c:a aac") {
 		t.Fatalf("unexpected software transcode args: %s", swArgs)
 	}
@@ -189,9 +198,9 @@ func TestBuildFFmpegArgsVideoTranscode(t *testing.T) {
 		t.Fatalf("software transcode should omit low_delay and vaapi: %s", swArgs)
 	}
 
-	// 3. Hardware VAAPI video transcode.
+	// 4. Hardware VAAPI video transcode.
 	cfg.VAAPIDevice = "/dev/dri/renderD128"
-	hwArgs := strings.Join(buildFFmpegArgs(cfg, src, false, true), " ")
+	hwArgs := strings.Join(buildFFmpegArgs(cfg, src, "", false, true), " ")
 	if !strings.Contains(hwArgs, "-hwaccel vaapi -hwaccel_device /dev/dri/renderD128") ||
 		!strings.Contains(hwArgs, "scale_vaapi=w=1920:h=1080:format=nv12") ||
 		!strings.Contains(hwArgs, "-c:v h264_vaapi") ||

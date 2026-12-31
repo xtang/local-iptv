@@ -22,6 +22,7 @@ type Channel struct {
 	Logo           string                `json:"logo,omitempty"`
 	Sources        []config.StreamSource `json:"-"`
 	SourceCount    int                   `json:"source_count"`
+	InputFormat    string                `json:"-"`
 	TranscodeAudio *bool                 `json:"-"`
 	TranscodeVideo *bool                 `json:"-"`
 }
@@ -260,6 +261,7 @@ func buildChannelsFromConfig(cfg config.SourcesConfig, ipv4 bool, entries []Entr
 				ID:             id,
 				Name:           fav.Name,
 				Group:          strings.TrimSpace(fav.Section),
+				InputFormat:    strings.TrimSpace(fav.InputFormat),
 				TranscodeAudio: fav.TranscodeAudio,
 				TranscodeVideo: fav.TranscodeVideo,
 			}

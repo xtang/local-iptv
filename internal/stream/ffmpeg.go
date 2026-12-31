@@ -20,7 +20,7 @@ type FFmpegProcess struct {
 
 // StartFFmpeg launches ffmpeg to remux (or transcode audio/video) a live source into clean MPEG-TS on stdout.
 // Notice: -re is intentionally NOT used for live sources, only for the built-in synthetic test://bars generator.
-func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.StreamSource, channelTranscodeAudio, channelTranscodeVideo *bool) (*FFmpegProcess, error) {
+func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.StreamSource, channelInputFormat string, channelTranscodeAudio, channelTranscodeVideo *bool) (*FFmpegProcess, error) {
 	transcodeAudio := cfg.TranscodeAudio
 	if channelTranscodeAudio != nil {
 		transcodeAudio = *channelTranscodeAudio
@@ -37,7 +37,12 @@ func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.Stream
 		transcodeVideo = *src.TranscodeVideo
 	}
 
-	args := buildFFmpegArgs(cfg, src, transcodeAudio, transcodeVideo)
+	inputFormat := strings.TrimSpace(channelInputFormat)
+	if f := strings.TrimSpace(src.InputFormat); f != "" {
+		inputFormat = f
+	}
+
+	args := buildFFmpegArgs(cfg, src, inputFormat, transcodeAudio, transcodeVideo)
 	cmd := exec.CommandContext(ctx, cfg.FFmpegPath, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -56,7 +61,7 @@ func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.Stream
 	}, nil
 }
 
-func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcodeAudio, transcodeVideo bool) []string {
+func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, inputFormat string, transcodeAudio, transcodeVideo bool) []string {
 	if src.URL == "test://bars" {
 		// Synthetic 720p color bars + 440Hz tone for local/DLNA link testing without external sources.
 		return []string{
@@ -127,6 +132,14 @@ func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcode
 			"-fflags", "+nobuffer+genpts+discardcorrupt",
 			"-flags", "low_delay",
 		)
+	}
+
+	if f := strings.ToLower(strings.TrimSpace(inputFormat)); f != "" {
+		args = append(args, "-f", f)
+		if f == "hls" {
+			// Explicitly opted-in HLS sources may serve extensionless/proxy segment URLs.
+			args = append(args, "-allowed_extensions", "ALL")
+		}
 	}
 
 	args = append(args,

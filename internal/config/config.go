@@ -64,6 +64,7 @@ type FavoriteChannel struct {
 	Match          []string       `json:"match"`
 	ManualURLs     []StreamSource `json:"manual_urls,omitempty"`
 	ManualOnly     *bool          `json:"manual_only,omitempty"`
+	InputFormat    string         `json:"input_format,omitempty"`
 	TranscodeAudio *bool          `json:"transcode_audio,omitempty"`
 	TranscodeVideo *bool          `json:"transcode_video,omitempty"`
 }
@@ -73,6 +74,7 @@ type StreamSource struct {
 	UserAgent      string            `json:"user_agent,omitempty"`
 	Referer        string            `json:"referer,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
+	InputFormat    string            `json:"input_format,omitempty"`
 	TranscodeAudio *bool             `json:"transcode_audio,omitempty"`
 	TranscodeVideo *bool             `json:"transcode_video,omitempty"`
 }
