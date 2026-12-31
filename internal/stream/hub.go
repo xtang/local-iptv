@@ -366,7 +366,9 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 		startTimeout = 8 * time.Second
 	}
 
-	const stallTimeout = 15 * time.Second
+	// Allow up to 30s between stdout bursts so long-segment HLS sources (e.g. 8-10s segments
+	// behind a CDN playlist cache) are not falsely killed while waiting for the next segment.
+	const stallTimeout = 30 * time.Second
 
 	var (
 		readyReached bool
