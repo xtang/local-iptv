@@ -1,5 +1,6 @@
 configs/config.json
 configs/channels.m3u
+docker-compose.override.yml
 data/
 local-iptv
 local-iptv-probe

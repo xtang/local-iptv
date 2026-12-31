@@ -18,9 +18,9 @@ type FFmpegProcess struct {
 	Stderr *bytes.Buffer
 }
 
-// StartFFmpeg launches ffmpeg to remux (or audio-transcode) a live source into clean MPEG-TS on stdout.
+// StartFFmpeg launches ffmpeg to remux (or transcode audio/video) a live source into clean MPEG-TS on stdout.
 // Notice: -re is intentionally NOT used for live sources, only for the built-in synthetic test://bars generator.
-func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.StreamSource, channelTranscodeAudio *bool) (*FFmpegProcess, error) {
+func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.StreamSource, channelTranscodeAudio, channelTranscodeVideo *bool) (*FFmpegProcess, error) {
 	transcodeAudio := cfg.TranscodeAudio
 	if channelTranscodeAudio != nil {
 		transcodeAudio = *channelTranscodeAudio
@@ -29,7 +29,15 @@ func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.Stream
 		transcodeAudio = *src.TranscodeAudio
 	}
 
-	args := buildFFmpegArgs(cfg, src, transcodeAudio)
+	transcodeVideo := false
+	if channelTranscodeVideo != nil {
+		transcodeVideo = *channelTranscodeVideo
+	}
+	if src.TranscodeVideo != nil {
+		transcodeVideo = *src.TranscodeVideo
+	}
+
+	args := buildFFmpegArgs(cfg, src, transcodeAudio, transcodeVideo)
 	cmd := exec.CommandContext(ctx, cfg.FFmpegPath, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -48,7 +56,7 @@ func StartFFmpeg(ctx context.Context, cfg config.StreamConfig, src config.Stream
 	}, nil
 }
 
-func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcodeAudio bool) []string {
+func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcodeAudio, transcodeVideo bool) []string {
 	if src.URL == "test://bars" {
 		// Synthetic 720p color bars + 440Hz tone for local/DLNA link testing without external sources.
 		return []string{
@@ -69,6 +77,16 @@ func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcode
 		"-hide_banner",
 		"-loglevel", "warning",
 		"-nostdin",
+	}
+
+	vaapiDev := strings.TrimSpace(cfg.VAAPIDevice)
+	useVAAPI := transcodeVideo && vaapiDev != ""
+	if useVAAPI {
+		args = append(args,
+			"-hwaccel", "vaapi",
+			"-hwaccel_device", vaapiDev,
+			"-hwaccel_output_format", "vaapi",
+		)
 	}
 
 	lowerURL := strings.ToLower(src.URL)
@@ -94,17 +112,64 @@ func buildFFmpegArgs(cfg config.StreamConfig, src config.StreamSource, transcode
 		)
 	}
 
+	if transcodeVideo {
+		// 4K HEVC multicast streams need a larger probe window to detect video headers reliably,
+		// and must avoid input -flags low_delay which disables multi-threaded HEVC decoding.
+		args = append(args,
+			"-probesize", "4M",
+			"-analyzeduration", "2000000",
+			"-fflags", "+genpts+discardcorrupt",
+		)
+	} else {
+		args = append(args,
+			"-probesize", "512k",
+			"-analyzeduration", "1000000",
+			"-fflags", "+nobuffer+genpts+discardcorrupt",
+			"-flags", "low_delay",
+		)
+	}
+
 	args = append(args,
-		"-probesize", "512k",
-		"-analyzeduration", "1000000",
-		"-fflags", "+nobuffer+genpts+discardcorrupt",
-		"-flags", "low_delay",
 		"-i", src.URL,
 		"-map", "0:v:0?",
 		"-map", "0:a:0?",
 	)
 
-	if transcodeAudio {
+	if transcodeVideo {
+		bitrate := strings.TrimSpace(cfg.VideoBitrate)
+		if bitrate == "" {
+			bitrate = "6M"
+		}
+		maxrate := strings.TrimSpace(cfg.VideoMaxRate)
+		if maxrate == "" {
+			maxrate = "8M"
+		}
+		if useVAAPI {
+			args = append(args,
+				"-vf", "scale_vaapi=w=1920:h=1080:format=nv12",
+				"-c:v", "h264_vaapi",
+				"-b:v", bitrate,
+				"-maxrate", maxrate,
+				"-bufsize", maxrate,
+				"-g", "50",
+			)
+		} else {
+			args = append(args,
+				"-vf", "scale=1920:1080:flags=fast_bilinear,format=yuv420p",
+				"-c:v", "libx264",
+				"-preset", "ultrafast",
+				"-tune", "zerolatency",
+				"-profile:v", "high",
+				"-level", "4.2",
+				"-g", "50",
+				"-b:v", bitrate,
+				"-maxrate", maxrate,
+				"-bufsize", maxrate,
+			)
+		}
+		// 4K broadcast streams frequently use LATM AAC or MP2; re-encode to standard ADTS AAC for DLNA compatibility.
+		args = append(args, "-c:a", "aac", "-ac", "2", "-b:a", "128k")
+	} else if transcodeAudio {
 		args = append(args, "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", "128k")
 	} else {
 		args = append(args, "-c", "copy")

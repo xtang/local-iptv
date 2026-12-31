@@ -356,7 +356,7 @@ func (s *Session) runSingleSource(src config.StreamSource) (bool, error) {
 	procCtx, procCancel := context.WithCancel(s.ctx)
 	defer procCancel()
 
-	proc, err := StartFFmpeg(procCtx, s.cfg, src, s.channel.TranscodeAudio)
+	proc, err := StartFFmpeg(procCtx, s.cfg, src, s.channel.TranscodeAudio, s.channel.TranscodeVideo)
 	if err != nil {
 		return false, err
 	}

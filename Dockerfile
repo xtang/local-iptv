@@ -10,7 +10,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/local-iptv ./cmd/s
 
 FROM alpine:3.21
 
-RUN apk add --no-cache ffmpeg ca-certificates tzdata
+RUN apk add --no-cache ffmpeg mesa-va-gallium ca-certificates tzdata
 
 ENV TZ=Asia/Shanghai
 ENV IPTV_CONFIG=/config/config.json

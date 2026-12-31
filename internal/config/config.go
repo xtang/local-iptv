@@ -40,6 +40,9 @@ type StreamConfig struct {
 	StartTimeoutSec int    `json:"start_timeout_sec"`
 	RingBufferKB    int    `json:"ring_buffer_kb"`
 	TranscodeAudio  bool   `json:"transcode_audio"`
+	VAAPIDevice     string `json:"vaapi_device,omitempty"`
+	VideoBitrate    string `json:"video_bitrate,omitempty"`
+	VideoMaxRate    string `json:"video_maxrate,omitempty"`
 	IPv4Only        bool   `json:"ipv4_only"`
 }
 
@@ -62,6 +65,7 @@ type FavoriteChannel struct {
 	ManualURLs     []StreamSource `json:"manual_urls,omitempty"`
 	ManualOnly     *bool          `json:"manual_only,omitempty"`
 	TranscodeAudio *bool          `json:"transcode_audio,omitempty"`
+	TranscodeVideo *bool          `json:"transcode_video,omitempty"`
 }
 
 type StreamSource struct {
@@ -70,6 +74,7 @@ type StreamSource struct {
 	Referer        string            `json:"referer,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
 	TranscodeAudio *bool             `json:"transcode_audio,omitempty"`
+	TranscodeVideo *bool             `json:"transcode_video,omitempty"`
 }
 
 func Default() *Config {
@@ -87,6 +92,8 @@ func Default() *Config {
 			StartTimeoutSec: 8,
 			RingBufferKB:    2048,
 			TranscodeAudio:  false,
+			VideoBitrate:    "6M",
+			VideoMaxRate:    "8M",
 			IPv4Only:        true,
 		},
 		Sources: SourcesConfig{
@@ -146,6 +153,9 @@ func applyEnvOverrides(cfg *Config) {
 	} else if v == "false" || v == "0" {
 		cfg.Stream.TranscodeAudio = false
 	}
+	if v := strings.TrimSpace(os.Getenv("IPTV_VAAPI_DEVICE")); v != "" {
+		cfg.Stream.VAAPIDevice = v
+	}
 }
 
 func applyDefaults(cfg *Config) {
@@ -173,6 +183,12 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Stream.RingBufferKB <= 0 {
 		cfg.Stream.RingBufferKB = def.Stream.RingBufferKB
+	}
+	if strings.TrimSpace(cfg.Stream.VideoBitrate) == "" {
+		cfg.Stream.VideoBitrate = def.Stream.VideoBitrate
+	}
+	if strings.TrimSpace(cfg.Stream.VideoMaxRate) == "" {
+		cfg.Stream.VideoMaxRate = def.Stream.VideoMaxRate
 	}
 	if cfg.Sources.RefreshIntervalMin <= 0 {
 		cfg.Sources.RefreshIntervalMin = def.Sources.RefreshIntervalMin

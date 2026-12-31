@@ -23,6 +23,7 @@ type Channel struct {
 	Sources        []config.StreamSource `json:"-"`
 	SourceCount    int                   `json:"source_count"`
 	TranscodeAudio *bool                 `json:"-"`
+	TranscodeVideo *bool                 `json:"-"`
 }
 
 type Store struct {
@@ -260,6 +261,7 @@ func buildChannelsFromConfig(cfg config.SourcesConfig, ipv4 bool, entries []Entr
 				Name:           fav.Name,
 				Group:          strings.TrimSpace(fav.Section),
 				TranscodeAudio: fav.TranscodeAudio,
+				TranscodeVideo: fav.TranscodeVideo,
 			}
 			seenURL := make(map[string]struct{})
 			addSrc := func(src config.StreamSource, checkExclude bool) {

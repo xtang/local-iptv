@@ -11,3 +11,7 @@ services:
     volumes:
       - ./configs/config.json:/config/config.json:ro
       - ./data:/data
+    # Optional: pass host GPU render node for VAAPI 4K HEVC -> 1080p H.264 transcoding
+    # (recommended: put this in a local docker-compose.override.yml so git stays clean)
+    # devices:
+    #   - /dev/dri:/dev/dri
