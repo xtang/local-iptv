@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,9 @@ type DiscoverFunc func(ctx context.Context, ifaceName string, timeout time.Durat
 // FetchDeviceFunc fetches a single DLNA MediaRenderer from a known LOCATION URL.
 type FetchDeviceFunc func(ctx context.Context, location string) (dlna.Device, error)
 
+// CheckDeviceFunc verifies whether a cached DLNA MediaRenderer is currently reachable on the LAN.
+type CheckDeviceFunc func(ctx context.Context, dev dlna.Device) error
+
 type Player struct {
 	cfg      *config.Config
 	store    *channels.Store
@@ -61,6 +65,7 @@ type Player struct {
 	dlnaCli  DLNAClient
 	discover DiscoverFunc
 	fetchDev FetchDeviceFunc
+	checkDev CheckDeviceFunc
 
 	listenPort string
 	seq        atomic.Uint64
@@ -71,6 +76,10 @@ type Player struct {
 
 	// opMu serializes DLNA/stream transitions so the dongle never receives overlapping SOAP commands.
 	opMu sync.Mutex
+
+	// probeMu deduplicates on-demand device reachability probes triggered when a web UI opens/refreshes.
+	probeMu     sync.Mutex
+	lastProbeAt time.Time
 
 	// stateMu guards snapshots read by /api/status.
 	stateMu      sync.RWMutex
@@ -95,6 +104,7 @@ func NewPlayer(cfg *config.Config, store *channels.Store, streams *stream.Manage
 		dlnaCli:    dlna.NewClient(),
 		discover:   dlna.DiscoverRenderers,
 		fetchDev:   dlna.FetchDevice,
+		checkDev:   defaultCheckDevice,
 		listenPort: port,
 		state:      StateIdle,
 		updatedAt:  time.Now(),
@@ -114,6 +124,13 @@ func (p *Player) SetDLNAHooks(cli DLNAClient, discover DiscoverFunc, fetch Fetch
 	}
 }
 
+// SetDeviceCheckHook allows unit tests to override the cached-device TCP reachability check.
+func (p *Player) SetDeviceCheckHook(check CheckDeviceFunc) {
+	if check != nil {
+		p.checkDev = check
+	}
+}
+
 // UpdateConfig hot-reloads controller configuration without interrupting active playback.
 func (p *Player) UpdateConfig(cfg *config.Config) {
 	if cfg == nil {
@@ -129,6 +146,110 @@ func (p *Player) getConfig() *config.Config {
 	cfg := p.cfg
 	p.stateMu.RUnlock()
 	return cfg
+}
+
+// ProbeDevice performs an on-demand reachability check (triggered when a client opens or refreshes the web UI).
+// If a cached renderer is unreachable, it clears the stale cache and runs a quick SSDP check in case the TV
+// changed IP/port or just powered back on. No background polling is performed when no client triggers it.
+func (p *Player) ProbeDevice(ctx context.Context) {
+	_, _, clients, running := p.streams.ActiveInfo()
+	if running && clients > 0 {
+		return
+	}
+
+	p.probeMu.Lock()
+	defer p.probeMu.Unlock()
+
+	if time.Since(p.lastProbeAt) < 3*time.Second {
+		return
+	}
+
+	p.stateMu.RLock()
+	var cached *dlna.Device
+	if p.activeDevice != nil {
+		d := *p.activeDevice
+		cached = &d
+	}
+	p.stateMu.RUnlock()
+
+	if cached != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		err := p.checkDev(checkCtx, *cached)
+		cancel()
+		if err == nil {
+			p.lastProbeAt = time.Now()
+			return
+		}
+		slog.Info("cached DLNA renderer is offline, clearing cache", "name", cached.FriendlyName, "host", cached.HostIP, "err", err)
+		p.stateMu.Lock()
+		if p.activeDevice != nil && p.activeDevice.ControlURL == cached.ControlURL {
+			p.activeDevice = nil
+			p.allDevices = nil
+		}
+		p.stateMu.Unlock()
+	}
+
+	// Quick SSDP check so a newly powered-on TV is detected immediately on page open.
+	cfg := p.getConfig()
+	timeout := 2 * time.Second
+	if cfg.DLNA.SSDPTimeoutSec > 0 && time.Duration(cfg.DLNA.SSDPTimeoutSec)*time.Second < timeout {
+		timeout = time.Duration(cfg.DLNA.SSDPTimeoutSec) * time.Second
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, timeout+500*time.Millisecond)
+	devs, err := p.discover(scanCtx, cfg.DLNA.Interface, timeout)
+	cancel()
+	if err != nil {
+		slog.Debug("on-demand ssdp probe returned error", "err", err)
+	}
+	if len(devs) == 0 && cfg.DLNA.LocationURL != "" {
+		fetchCtx, fcancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		if dev, ferr := p.fetchDev(fetchCtx, cfg.DLNA.LocationURL); ferr == nil {
+			devs = append(devs, dev)
+		}
+		fcancel()
+	}
+
+	selected := pickDevice(devs, cfg.DLNA.DeviceNameContains)
+	p.stateMu.Lock()
+	if selected != nil {
+		p.allDevices = devs
+		p.activeDevice = selected
+		slog.Info("selected DLNA renderer", "name", selected.FriendlyName, "host", selected.HostIP, "control_url", selected.ControlURL)
+	} else {
+		p.allDevices = nil
+		p.activeDevice = nil
+	}
+	p.stateMu.Unlock()
+
+	p.lastProbeAt = time.Now()
+}
+
+func defaultCheckDevice(ctx context.Context, dev dlna.Device) error {
+	raw := strings.TrimSpace(dev.ControlURL)
+	if raw == "" {
+		raw = strings.TrimSpace(dev.Location)
+	}
+	if raw == "" {
+		return errors.New("empty device url")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid device url %q", raw)
+	}
+	addr := u.Host
+	if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+		if u.Scheme == "https" {
+			addr = net.JoinHostPort(addr, "443")
+		} else {
+			addr = net.JoinHostPort(addr, "80")
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 1200 * time.Millisecond}).DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
 }
 
 func (p *Player) RescanDevices(ctx context.Context) ([]dlna.Device, *dlna.Device, error) {

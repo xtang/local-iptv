@@ -550,6 +550,8 @@
     let pendingChannelId = null;
     let lastCatalogVersion = null;
     let catalogReloading = false;
+    let statusProbeInFlight = false;
+    let statusReqSeq = 0;
 
     const connDot = document.getElementById('connDot');
     const connText = document.getElementById('connText');
@@ -649,9 +651,16 @@
       }
     }
 
-    async function loadStatus() {
+    async function loadStatus(probe = false) {
+      if (!probe && statusProbeInFlight) return;
+      const seq = ++statusReqSeq;
+      if (probe) {
+        statusProbeInFlight = true;
+      }
       try {
-        currentStatus = await fetchJSON('/api/status');
+        const data = await fetchJSON(probe ? '/api/status?probe=1' : '/api/status');
+        if (seq < statusReqSeq) return;
+        currentStatus = data;
         const nextVer = currentStatus && currentStatus.catalog_version;
         if (nextVer) {
           if (lastCatalogVersion !== null && nextVer !== lastCatalogVersion) {
@@ -664,10 +673,15 @@
         renderStatus();
         updateActiveButtonStates();
       } catch (err) {
+        if (seq < statusReqSeq) return;
         connDot.className = 'dot offline';
         connText.textContent = '未连上家里 Wi-Fi';
         nowBar.className = 'now-bar error';
         nowText.textContent = '无法连接主机，请检查 Wi-Fi';
+      } finally {
+        if (probe) {
+          statusProbeInFlight = false;
+        }
       }
     }
 
@@ -1020,13 +1034,13 @@
     });
 
     loadChannels();
-    loadStatus();
+    loadStatus(true);
     loadEPG();
-    setInterval(loadStatus, 3000);
+    setInterval(() => loadStatus(false), 3000);
     setInterval(loadEPG, 60000);
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
-        loadStatus();
+        loadStatus(true);
         loadEPG();
       }
     });

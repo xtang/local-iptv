@@ -238,6 +238,9 @@ func main() {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
+		if r.URL.Query().Get("probe") == "1" {
+			player.ProbeDevice(r.Context())
+		}
 		writeJSON(w, http.StatusOK, player.Status())
 	})
 

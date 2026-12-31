@@ -167,3 +167,67 @@ func TestPlayerPlayRetryAndStop(t *testing.T) {
 		t.Fatalf("expected CatalogVersion to change after catalog update, stayed %q", nextVer)
 	}
 }
+
+func TestProbeDeviceClearsOfflineCacheAndRediscoversOnline(t *testing.T) {
+	cfg := config.Default()
+	cfg.DLNA.SSDPTimeoutSec = 1
+	store := channels.NewStore(cfg.Sources, true, "TestUA")
+	mgr := stream.NewManager(cfg.Stream, store)
+	defer mgr.StopAll()
+
+	player := NewPlayer(cfg, store, mgr)
+
+	online := true
+	dev := dlna.Device{
+		FriendlyName: "LivingRoom-DMR",
+		HostIP:       "192.168.1.50",
+		Location:     "http://192.168.1.50:49152/desc.xml",
+		ControlURL:   "http://192.168.1.50:49152/ctl",
+		ServiceType:  "urn:schemas-upnp-org:service:AVTransport:1",
+	}
+
+	player.SetDLNAHooks(
+		&fakeDLNA{},
+		func(ctx context.Context, ifaceName string, timeout time.Duration) ([]dlna.Device, error) {
+			if online {
+				return []dlna.Device{dev}, nil
+			}
+			return nil, nil
+		},
+		nil,
+	)
+	player.SetDeviceCheckHook(func(ctx context.Context, d dlna.Device) error {
+		if online {
+			return nil
+		}
+		return errors.New("connection timed out")
+	})
+
+	// Initial probe discovers the powered-on TV.
+	player.ProbeDevice(context.Background())
+	if st := player.Status(); st.Device == nil || st.Device.FriendlyName != "LivingRoom-DMR" {
+		t.Fatalf("expected ProbeDevice to find online TV, got %+v", st.Device)
+	}
+
+	// Simulate TV turning off; after cooldown, ProbeDevice clears stale cached device.
+	online = false
+	player.probeMu.Lock()
+	player.lastProbeAt = time.Time{}
+	player.probeMu.Unlock()
+
+	player.ProbeDevice(context.Background())
+	if st := player.Status(); st.Device != nil {
+		t.Fatalf("expected ProbeDevice to clear offline TV from cache, still got %+v", st.Device)
+	}
+
+	// Simulate TV turning back on; ProbeDevice detects it on next page open.
+	online = true
+	player.probeMu.Lock()
+	player.lastProbeAt = time.Time{}
+	player.probeMu.Unlock()
+
+	player.ProbeDevice(context.Background())
+	if st := player.Status(); st.Device == nil || st.Device.FriendlyName != "LivingRoom-DMR" {
+		t.Fatalf("expected ProbeDevice to rediscover TV once back online, got %+v", st.Device)
+	}
+}
