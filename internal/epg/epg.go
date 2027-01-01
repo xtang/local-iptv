@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -303,6 +304,11 @@ func lookupChannelProgs(index map[string][]rawProgram, ch channels.Channel) []ra
 		channels.NormalizeName(ch.Name),
 		channels.NormalizeName(ch.ID),
 	}
+	for _, alias := range ch.Match {
+		if k := channels.NormalizeName(alias); k != "" {
+			candidates = append(candidates, k)
+		}
+	}
 	// Handle common CHC naming variant between M3U and EPG ("CHC家庭影院" <-> "CHC家庭电影").
 	if strings.Contains(ch.Name, "家庭影院") {
 		candidates = append(candidates, channels.NormalizeName(strings.ReplaceAll(ch.Name, "家庭影院", "家庭电影")))
@@ -319,6 +325,34 @@ func lookupChannelProgs(index map[string][]rawProgram, ch channels.Channel) []ra
 }
 
 func (s *Store) fetchAndParse(ctx context.Context, src, ua string, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+	if strings.Contains(src, "{date}") {
+		now := time.Now()
+		dates := []string{now.Format("20060102")}
+		if now.Hour() >= 22 {
+			dates = append(dates, now.Add(24*time.Hour).Format("20060102"))
+		}
+		merged := make(map[string][]rawProgram)
+		var lastErr error
+		for _, d := range dates {
+			expanded := strings.ReplaceAll(src, "{date}", d)
+			part, err := s.fetchSingleFeed(ctx, expanded, ua, winStart, winEnd)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			for k, progs := range part {
+				merged[k] = append(merged[k], progs...)
+			}
+		}
+		if len(merged) == 0 && lastErr != nil {
+			return nil, lastErr
+		}
+		return merged, nil
+	}
+	return s.fetchSingleFeed(ctx, src, ua, winStart, winEnd)
+}
+
+func (s *Store) fetchSingleFeed(ctx context.Context, src, ua string, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
 	var rc io.ReadCloser
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
@@ -346,7 +380,107 @@ func (s *Store) fetchAndParse(ctx context.Context, src, ua string, winStart, win
 	}
 	defer rc.Close()
 
-	return ParseXMLTV(rc, winStart, winEnd)
+	return ParseFeed(rc, winStart, winEnd)
+}
+
+// ParseFeed auto-detects JSON EPG payloads (such as CNTV's epginfo3 format) vs XMLTV (plain or gzipped).
+func ParseFeed(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	magic, err := br.Peek(2)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+
+	var reader io.Reader = br
+	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("gzip reader: %w", err)
+		}
+		defer gz.Close()
+		reader = gz
+	}
+
+	decReader := bufio.NewReaderSize(reader, 64*1024)
+	peek, _ := decReader.Peek(64)
+	trimmed := strings.TrimSpace(string(peek))
+	if strings.HasPrefix(trimmed, "{") {
+		return ParseJSONEPG(decReader, winStart, winEnd)
+	}
+	return ParseXMLTV(decReader, winStart, winEnd)
+}
+
+// ParseJSONEPG parses real-time JSON EPG feeds structured as:
+// { "<channel_key>": { "channelName": "...", "program": [ { "t": "Title", "st": 1700000000, "et": 1700003600 } ] } }.
+func ParseJSONEPG(r io.Reader, winStart, winEnd time.Time) (map[string][]rawProgram, error) {
+	var raw map[string]json.RawMessage
+	if err := json.NewDecoder(r).Decode(&raw); err != nil {
+		return nil, fmt.Errorf("decode json epg: %w", err)
+	}
+
+	type jsonProg struct {
+		Title string `json:"t"`
+		Start int64  `json:"st"`
+		Stop  int64  `json:"et"`
+	}
+	type jsonChannel struct {
+		ChannelName string     `json:"channelName"`
+		Program     []jsonProg `json:"program"`
+	}
+
+	out := make(map[string][]rawProgram)
+	for key, val := range raw {
+		var ch jsonChannel
+		if err := json.Unmarshal(val, &ch); err != nil || len(ch.Program) == 0 {
+			continue
+		}
+
+		progs := make([]rawProgram, 0, len(ch.Program))
+		for _, p := range ch.Program {
+			title := strings.TrimSpace(p.Title)
+			if title == "" || p.Start <= 0 || p.Stop <= p.Start {
+				continue
+			}
+			st := time.Unix(p.Start, 0)
+			et := time.Unix(p.Stop, 0)
+			if !winStart.IsZero() && et.Before(winStart) {
+				continue
+			}
+			if !winEnd.IsZero() && st.After(winEnd) {
+				continue
+			}
+			progs = append(progs, rawProgram{
+				Title: title,
+				Start: st,
+				Stop:  et,
+			})
+		}
+		if len(progs) == 0 {
+			continue
+		}
+		sort.Slice(progs, func(i, j int) bool {
+			return progs[i].Start.Before(progs[j].Start)
+		})
+
+		keys := make([]string, 0, 3)
+		if k := channels.NormalizeName(ch.ChannelName); k != "" {
+			keys = append(keys, k)
+		}
+		if trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(ch.ChannelName), "CCTV-"), "CCTV"); trimmed != "" && trimmed != ch.ChannelName {
+			if k := channels.NormalizeName(trimmed); k != "" {
+				keys = append(keys, k)
+			}
+		}
+		if k := channels.NormalizeName(key); k != "" {
+			keys = append(keys, k)
+		}
+		for _, k := range keys {
+			if _, exists := out[k]; !exists {
+				out[k] = progs
+			}
+		}
+	}
+	return out, nil
 }
 
 // ParseXMLTV streams an XMLTV feed (plain XML or gzip-compressed) and indexes programmes by normalized channel name.

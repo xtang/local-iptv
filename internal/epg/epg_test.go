@@ -123,3 +123,80 @@ func TestParseXMLTVDeduplicatesChannelKeys(t *testing.T) {
 		t.Fatalf("unexpected next: %+v", gp.Next)
 	}
 }
+
+func TestParseJSONEPGAndMatchAliases(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	t1 := time.Date(2027, 1, 1, 18, 29, 0, 0, loc)
+	t2 := time.Date(2027, 1, 1, 19, 30, 0, 0, loc)
+	t3 := time.Date(2027, 1, 1, 20, 35, 0, 0, loc)
+
+	jsonPayload := `{
+		"cctv5plus": {
+			"channelName": "CCTV-5+ 体育赛事",
+			"program": [
+				{"t": "实况录像-WTT总决赛2026 比赛 5", "st": ` + formatInt64(t1.Unix()) + `, "et": ` + formatInt64(t2.Unix()) + `},
+				{"t": "2026浙江省城市篮球联赛", "st": ` + formatInt64(t2.Unix()) + `, "et": ` + formatInt64(t3.Unix()) + `}
+			]
+		},
+		"cctvfyzq": {
+			"channelName": "CCTV-风云足球",
+			"program": [
+				{"t": "实况录像-女足世界杯", "st": ` + formatInt64(t1.Unix()) + `, "et": ` + formatInt64(t3.Unix()) + `}
+			]
+		},
+		"btvty": {
+			"channelName": "北京体育休闲",
+			"program": [
+				{"t": "晚间体育新闻", "st": ` + formatInt64(t1.Unix()) + `, "et": ` + formatInt64(t3.Unix()) + `}
+			]
+		}
+	}`
+
+	now := time.Date(2027, 1, 1, 18, 45, 0, 0, loc)
+	parsed, err := ParseFeed(bytes.NewBufferString(jsonPayload), now.Add(-6*time.Hour), now.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("ParseFeed JSON failed: %v", err)
+	}
+
+	st := NewStore(config.EPGConfig{
+		URLs:              []string{"memory"},
+		HighlightLabel:    "乒乓球",
+		HighlightKeywords: []string{"WTT", "乒乓"},
+	}, "TestUA")
+	st.byNormKey = parsed
+
+	snap := st.Query(now, []channels.Channel{
+		{ID: "cctv5p", Name: "CCTV-5+ 赛事"},
+		{ID: "fyzq", Name: "风云足球", Match: []string{"风云足球", "CCTV-风云足球"}},
+		{ID: "brtvty", Name: "BRTV 体育休闲", Match: []string{"BRTV体育休闲", "北京体育休闲"}},
+	})
+
+	if g := snap.ByChannel["cctv5p"]; g.Current == nil || !g.Current.Highlight || g.Current.CleanTitle != "WTT总决赛2026 比赛 5" {
+		t.Fatalf("unexpected cctv5p guide: %+v", g)
+	}
+	if g := snap.ByChannel["fyzq"]; g.Current == nil || g.Current.CleanTitle != "女足世界杯" {
+		t.Fatalf("unexpected fyzq guide: %+v", g)
+	}
+	if g := snap.ByChannel["brtvty"]; g.Current == nil || g.Current.CleanTitle != "晚间体育新闻" {
+		t.Fatalf("unexpected brtvty alias guide: %+v", g)
+	}
+	if len(snap.Highlights) != 1 || !snap.Highlights[0].Live || snap.Highlights[0].ChannelID != "cctv5p" {
+		t.Fatalf("expected live WTT highlight on cctv5p, got %+v", snap.Highlights)
+	}
+}
+
+func formatInt64(v int64) string {
+	return time.Unix(v, 0).Format("") + func(n int64) string {
+		if n == 0 {
+			return "0"
+		}
+		var b [24]byte
+		i := len(b)
+		for n > 0 {
+			i--
+			b[i] = byte('0' + n%10)
+			n /= 10
+		}
+		return string(b[i:])
+	}(v)
+}

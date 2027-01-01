@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -21,7 +22,9 @@ func main() {
 	listenAddr := flag.String("listen", ":4022", "HTTP listen address (e.g. 192.168.1.10:4022)")
 	ifaceName := flag.String("iface", "", "Network interface for joining multicast groups (e.g. eth1)")
 	readBufMB := flag.Int("read-buf-mb", 4, "UDP receive buffer size in MB")
-	readTimeout := flag.Duration("read-timeout", 8*time.Second, "Timeout waiting for multicast packets")
+	readTimeout := flag.Duration("read-timeout", 8*time.Second, "Initial timeout waiting for first multicast packet")
+	rejoinAfter := flag.Duration("rejoin-after", 2500*time.Millisecond, "Re-join IGMP multicast group if no packets arrive for this duration mid-stream (0 to disable)")
+	maxRejoins := flag.Int("max-rejoins", 4, "Maximum consecutive mid-stream IGMP re-join attempts before closing")
 	flag.Parse()
 
 	var ifi *net.Interface
@@ -45,10 +48,10 @@ func main() {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("/rtp/", func(w http.ResponseWriter, r *http.Request) {
-		serveMulticast(w, r, ifi, readBufBytes, *readTimeout, true)
+		serveMulticast(w, r, ifi, readBufBytes, *readTimeout, *rejoinAfter, *maxRejoins, true)
 	})
 	mux.HandleFunc("/udp/", func(w http.ResponseWriter, r *http.Request) {
-		serveMulticast(w, r, ifi, readBufBytes, *readTimeout, false)
+		serveMulticast(w, r, ifi, readBufBytes, *readTimeout, *rejoinAfter, *maxRejoins, false)
 	})
 
 	srv := &http.Server{
@@ -68,14 +71,29 @@ func main() {
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	slog.Info("rtpproxy listening", "addr", *listenAddr, "iface", *ifaceName, "read_buf_mb", *readBufMB)
+	slog.Info("rtpproxy listening", "addr", *listenAddr, "iface", *ifaceName, "read_buf_mb", *readBufMB, "rejoin_after", rejoinAfter.String(), "max_rejoins", *maxRejoins)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		slog.Error("rtpproxy server error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func serveMulticast(w http.ResponseWriter, r *http.Request, ifi *net.Interface, readBufBytes int, readTimeout time.Duration, stripRTP bool) {
+func joinMulticast(ifi *net.Interface, groupAddr *net.UDPAddr, readBufBytes int) (*net.UDPConn, error) {
+	activeIfi := ifi
+	if ifi != nil {
+		if refreshed, rerr := net.InterfaceByName(ifi.Name); rerr == nil {
+			activeIfi = refreshed
+		}
+	}
+	conn, err := net.ListenMulticastUDP("udp4", activeIfi, groupAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetReadBuffer(readBufBytes)
+	return conn, nil
+}
+
+func serveMulticast(w http.ResponseWriter, r *http.Request, ifi *net.Interface, readBufBytes int, readTimeout, rejoinAfter time.Duration, maxRejoins int, stripRTP bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -100,31 +118,37 @@ func serveMulticast(w http.ResponseWriter, r *http.Request, ifi *net.Interface, 
 		return
 	}
 
-	// Re-resolve interface dynamically if provided so temporary link flap recovers cleanly.
-	activeIfi := ifi
-	if ifi != nil {
-		if refreshed, rerr := net.InterfaceByName(ifi.Name); rerr == nil {
-			activeIfi = refreshed
-		}
-	}
-
-	conn, err := net.ListenMulticastUDP("udp4", activeIfi, groupAddr)
+	conn, err := joinMulticast(ifi, groupAddr, readBufBytes)
 	if err != nil {
 		slog.Warn("multicast join failed", "group", groupAddr.String(), "err", err)
 		http.Error(w, "multicast join failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	defer conn.Close()
 
-	_ = conn.SetReadBuffer(readBufBytes)
+	var connMu sync.Mutex
+	activeConn := conn
+	closeActiveConn := func() {
+		connMu.Lock()
+		c := activeConn
+		activeConn = nil
+		connMu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+	defer closeActiveConn()
 
-	// Unblock Read immediately if the HTTP client disconnects.
+	// Unblock Read immediately on whichever UDP socket is currently active if the HTTP client disconnects.
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		select {
 		case <-r.Context().Done():
-			_ = conn.SetReadDeadline(time.Now())
+			connMu.Lock()
+			if activeConn != nil {
+				_ = activeConn.SetReadDeadline(time.Now())
+			}
+			connMu.Unlock()
 		case <-done:
 		}
 	}()
@@ -139,23 +163,62 @@ func serveMulticast(w http.ResponseWriter, r *http.Request, ifi *net.Interface, 
 	var lastSeq uint16
 	hasSeq := false
 	var drops uint64
+	consecutiveRejoins := 0
 
 	for {
 		if r.Context().Err() != nil {
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+
+		deadline := readTimeout
+		if headerWritten && rejoinAfter > 0 {
+			deadline = rejoinAfter
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(deadline))
 		n, _, err := conn.ReadFromUDP(pkt)
 		if err != nil {
 			if r.Context().Err() != nil {
 				return
 			}
+			var netErr net.Error
+			isTimeout := errors.As(err, &netErr) && netErr.Timeout()
+
+			// Mid-stream stall recovery (e.g. Wi-Fi WPA2 GTK group key rekey or brief link flap):
+			// re-issue IGMP Join without tearing down the downstream HTTP connection.
+			if headerWritten && isTimeout && rejoinAfter > 0 && consecutiveRejoins < maxRejoins {
+				consecutiveRejoins++
+				slog.Info("multicast stalled mid-stream, rejoining IGMP group",
+					"group", groupAddr.String(),
+					"attempt", consecutiveRejoins,
+					"max", maxRejoins,
+					"remote", r.RemoteAddr,
+				)
+				closeActiveConn()
+				newConn, jerr := joinMulticast(ifi, groupAddr, readBufBytes)
+				if jerr != nil {
+					slog.Warn("multicast rejoin failed", "group", groupAddr.String(), "attempt", consecutiveRejoins, "err", jerr)
+					select {
+					case <-time.After(500 * time.Millisecond):
+						continue
+					case <-r.Context().Done():
+						return
+					}
+				}
+				connMu.Lock()
+				activeConn = newConn
+				connMu.Unlock()
+				conn = newConn
+				hasSeq = false
+				continue
+			}
+
 			if !headerWritten {
 				http.Error(w, "no multicast packets received", http.StatusGatewayTimeout)
 			}
-			slog.Warn("multicast read error", "group", groupAddr.String(), "err", err, "rtp_drops", drops)
+			slog.Warn("multicast read error", "group", groupAddr.String(), "err", err, "rtp_drops", drops, "rejoins", consecutiveRejoins)
 			return
 		}
+		consecutiveRejoins = 0
 
 		payload := pkt[:n]
 		if stripRTP {
